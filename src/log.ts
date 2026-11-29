@@ -1,7 +1,7 @@
 import { debuglog } from "node:util";
 
 /**
- * The SDK's logging, following the Rust SDK's policy: one `debug` line per RPC with its
+ * The SDK's logging policy: one `debug` line per RPC with its
  * identifying fields and no payloads, and `warn` only for an error the SDK ran into on
  * its own behalf and then carried on without (the result the caller sees says nothing
  * about it). Never a token, a client secret, a client id or a token URL.

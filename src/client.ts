@@ -189,8 +189,8 @@ export class RociaDbBuilder {
    * Set the largest single protobuf message the client will decode, in bytes. Left
    * unset, grpc-js' own default of 4 MiB applies. Raise it when one document, or one page
    * of documents, can exceed that. It is a memory bound: raise it to what your data
-   * needs. Unlike the Rust SDK, this cannot apply to {@link buildWithChannel}: grpc-js
-   * reads it from the channel, so set `grpc.max_receive_message_length` on yours.
+   * needs. It cannot apply to {@link buildWithChannel}: grpc-js reads it from the
+   * channel, so set `grpc.max_receive_message_length` on yours.
    */
   maxDecodingMessageSize(bytes: number): this {
     this.#maxDecodingMessageSize = bytes;

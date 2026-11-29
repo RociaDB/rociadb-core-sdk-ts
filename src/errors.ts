@@ -1,25 +1,23 @@
 import { status } from "@grpc/grpc-js";
 
 /**
- * Why a {@link RociaDbError} happened — the TypeScript spelling of the Rust SDK's
- * `RociaDbError` variants, one value per variant:
+ * Why a {@link RociaDbError} happened:
  *
- * | `kind` | Rust variant | Meaning |
- * | --- | --- | --- |
- * | `"status"` | `Status` | The server (or the transport, after the client was built) answered with a non-OK gRPC status. {@link RociaDbError.code} and {@link RociaDbError.reason} are set. |
- * | `"config"` | `Config` | A configuration mistake: a missing or malformed host, a missing `AUTH_*` value, a zero timeout or a zero `maxFileBytes`. |
- * | `"connection"` | `Connection` | The initial dial failed. Once a client exists, a lost connection arrives as a `"status"` error carrying `UNAVAILABLE` instead. |
- * | `"auth"` | `Auth` | Fetching an OAuth2 token failed. |
- * | `"encode"` | `Encode` | A value could not be serialized to JSON. |
- * | `"decode"` | `Decode` | A response could not be decoded: bad JSON, a malformed `uint64`, ids that do not pair with documents, or an unreadable {@link FileTimestamp}. |
- * | `"io"` | `Io` | An I/O handle the caller supplied failed: an upload chunk source that threw, or a download writer that refused bytes. {@link RociaDbError.context} says which. |
- * | `"validation"` | `Validation` | A client-side rule on one call's arguments: a bad page limit, an oversized file, a checksum of the wrong length, a chunk source whose size disagrees with `sizeBytes`. |
- * | `"checksumMismatch"` | `ChecksumMismatch` | A verified download hashed to something other than the stored checksum. |
- * | `"sizeMismatch"` | `SizeMismatch` | A verified download delivered a different number of bytes than the stored size. |
+ * | `kind` | Meaning |
+ * | --- | --- |
+ * | `"status"` | The server (or the transport, after the client was built) answered with a non-OK gRPC status. {@link RociaDbError.code} and {@link RociaDbError.reason} are set. |
+ * | `"config"` | A configuration mistake: a missing or malformed host, a missing `AUTH_*` value, a zero timeout or a zero `maxFileBytes`. |
+ * | `"connection"` | The initial dial failed. Once a client exists, a lost connection arrives as a `"status"` error carrying `UNAVAILABLE` instead. |
+ * | `"auth"` | Fetching an OAuth2 token failed. |
+ * | `"encode"` | A value could not be serialized to JSON. |
+ * | `"decode"` | A response could not be decoded: bad JSON, a malformed `uint64`, ids that do not pair with documents, or an unreadable {@link FileTimestamp}. |
+ * | `"io"` | An I/O handle the caller supplied failed: an upload chunk source that threw, or a download writer that refused bytes. {@link RociaDbError.context} says which. |
+ * | `"validation"` | A client-side rule on one call's arguments: a bad page limit, an oversized file, a checksum of the wrong length, a chunk source whose size disagrees with `sizeBytes`. |
+ * | `"checksumMismatch"` | A verified download hashed to something other than the stored checksum. |
+ * | `"sizeMismatch"` | A verified download delivered a different number of bytes than the stored size. |
  *
- * Narrowing on `error.kind` gets the exhaustiveness check the Rust SDK gets from a
- * `match`. Like the Rust enum (which is `#[non_exhaustive]`), the set may grow in a minor
- * release, so a `switch` should keep a `default` branch.
+ * Narrowing on `error.kind` gets an exhaustiveness check from `tsc`. The set may grow in
+ * a minor release, so a `switch` should keep a `default` branch.
  */
 export type RociaDbErrorKind =
   | "status"

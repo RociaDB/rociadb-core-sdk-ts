@@ -7,12 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.0.0] - 2026-11-29
 
-A breaking release that gives the package **the same interface as the Rust SDK
-2.0.0** ([`rociadb-core-sdk-rust`](https://github.com/RociaDB/rociadb-core-sdk-rust)
-at `v2.0.0`): the same methods, with the same arguments in the same order, the
-same option and input shapes, and the same error causes — spelled the
-TypeScript way. The `.proto` is synced byte for byte with the Rust SDK's, which
-speaks the **rocia-db 1.0.0** contract. Nothing is deprecated: the 1.x names are
+A breaking release. The client speaks the **rocia-db 1.0.0** contract and is
+restructured around one method per operation, with options passed last and
+positional pagination; authentication, transport and resilience gain the
+controls a production deployment needs. Nothing is deprecated: the 1.x names are
 gone, and the table below maps every one of them.
 
 ### Breaking
@@ -55,7 +53,8 @@ gone, and the table below maps every one of them.
 
   The upload names swapped on purpose: 1.x's `uploadFileStream` (the assisted
   tier) is now `uploadFileChunked`, and 1.x's `uploadFileRaw` (the raw tier) is
-  now `uploadFileStream`, so each name now means what it means in the Rust SDK.
+  now `uploadFileStream`: "chunked" names the tier that re-chunks for you, and
+  "stream" the one that takes your message stream as is.
   **Porting 1.x upload code by keeping the name `uploadFileStream` silently
   lands on the raw tier** — follow the table.
 
@@ -77,7 +76,7 @@ gone, and the table below maps every one of them.
   `"failed to load document: document not found"`) instead of
   `"GetDoc failed"`, and carries the new `operation` field. Encode and decode
   errors name what failed (`context`).
-- **Authentication is driven by a background refresh**, as in the Rust SDK, not
+- **Authentication is driven by a background refresh**, not
   by a lazy check before each call: the token is refreshed after two thirds of
   its lifetime, a failed refresh is retried with backoff, and every unary RPC
   answered `UNAUTHENTICATED` refreshes and retries once on its own. Concurrent
@@ -85,7 +84,7 @@ gone, and the table below maps every one of them.
 - **`addEdge` now defaults its `requestId` to `add_edge:<uuid>`** instead of a
   bare UUID, on the single and batch paths alike.
 - **Builder setters no longer validate.** `connectTimeout(0)` used to throw at
-  once; every value is now checked by `build()`, as in the Rust SDK.
+  once; every value is now checked by `build()`.
 - The pure helpers 1.x exported from `client.js` for its own tests
   (`computeOrValidateChecksum`, `requireChecksumLength`, `requireStreamChecksum`,
   `rechunkToUploadSize`, `buildUploadStreamRequests`, `buildRawUploadRequests`,
@@ -95,8 +94,12 @@ gone, and the table below maps every one of them.
 ### Added
 
 - **Compatibility with rocia-db 1.0.0**: `proto/upstream/v1/upstream.proto` is
-  a byte-for-byte copy of the Rust SDK's at `v2.0.0`, adding `GetEdge`, document
-  `ids`, file `created_at` / `updated_at`, and an `optional` page limit.
+  a byte-for-byte copy of the contract published in
+  [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks) for that release
+  (`proto/v1.0.0/rocia.proto`), adding `GetEdge`, document `ids`, file
+  `created_at` / `updated_at`, and an `optional` page limit. `proto/CONTRACT`
+  names the version, and `npm run check:proto` — run in CI — fails if the copy
+  drifts from the published one.
 - `getEdge<T>(t, g, edgeId)` → `Edge<T>` (`edgeId`, `from`, `to`, `label`,
   `value`), the 23rd RPC.
 - `DocumentPage.ids`: the id each document on a `listDocuments`,
@@ -143,7 +146,9 @@ gone, and the table below maps every one of them.
 - Debug logging through `NODE_DEBUG=rociadb`: one line per RPC with its
   identifiers and no payloads.
 - An integration suite running the real client against an in-process gRPC server
-  and a mock OAuth2 identity provider (`src/test/support/`), and this changelog.
+  and a mock OAuth2 identity provider (`src/test/support/`), a GitHub Actions
+  workflow (typecheck, tests on Node.js 20, 22 and 24, package contents, and the
+  contract check), and this changelog.
 
 ### Changed
 

@@ -41,7 +41,7 @@ test("endpointFromHost: a path, query, fragment, credentials or other scheme is 
   }
 });
 
-test("the connect timeout defaults to 10 s, as in the Rust SDK", () => {
+test("the connect timeout defaults to 10 s", () => {
   assert.equal(DEFAULT_CONNECT_TIMEOUT_MS, 10_000);
 });
 

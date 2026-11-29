@@ -9,18 +9,13 @@ bookkeeping and the file-upload wire contract, so callers work with plain
 TypeScript values instead of hand-building protobuf messages.
 
 It speaks the gRPC contract of **rocia-db 1.0.0**: the `.proto` in
-[`proto/`](proto/) is a byte-for-byte copy of the one in the Rust SDK
-([`rociadb-core-sdk-rust`](https://github.com/RociaDB/rociadb-core-sdk-rust) at
-`v2.0.0`), itself a copy of the server's at `v1.0.0`. An older server still
-answers every call; it just leaves out what 1.0.0 added — document ids on
-listings, and caller-supplied file dates.
+[`proto/`](proto/) is a byte-for-byte copy of the contract published in
+[`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks) for that server
+release, and [`proto/CONTRACT`](proto/CONTRACT) names the version. An older
+server still answers every call; it just leaves out what 1.0.0 added — document
+ids on listings, and caller-supplied file dates.
 
-**Version 2.0.0 has the same interface as the Rust SDK 2.0.0**: the same
-methods with the same arguments in the same order, spelled in camelCase, the
-same option and input shapes, and the same error causes. See
-[Parity with the Rust SDK](#parity-with-the-rust-sdk) for the few places the two
-languages legitimately differ, and [`CHANGELOG.md`](CHANGELOG.md) for the
-migration from 1.x.
+Upgrading from 1.x? See [`CHANGELOG.md`](CHANGELOG.md) for the migration table.
 
 ## Contents
 
@@ -35,7 +30,6 @@ migration from 1.x.
 - [Tenants](#tenants)
 - [Transport and TLS](#transport-and-tls)
 - [Raw protobuf access](#raw-protobuf-access)
-- [Parity with the Rust SDK](#parity-with-the-rust-sdk)
 - [Development](#development)
 
 ## Installation
@@ -478,34 +472,6 @@ needs a custom gRPC client against the same `.proto`. That subpath is **not**
 covered by semantic versioning: it reflects `@grpc/proto-loader`'s output and
 can change in any release.
 
-## Parity with the Rust SDK
-
-The two SDKs cover the same 23 RPCs with the same methods, argument order,
-options and error causes. Names translate mechanically (`put_document` ↔
-`putDocument`, `download_file_verified_to` ↔ `downloadFileVerifiedTo`,
-`RociaDbError::ChecksumMismatch` ↔ `kind: "checksumMismatch"`). Where the
-languages differ:
-
-| Rust | TypeScript | Why |
-| --- | --- | --- |
-| Options structs built with `new()` + `with_*` setters | Plain option objects: `{ requestId, nodeBinding }` | Each language's idiom; the fields are the same. |
-| `Option<u32>` limit, `Option<&str>` cursor | `limit?: number, cursor?: string` | Same positions. |
-| `Duration` | milliseconds (`number`) | |
-| `u64` | `bigint` | Preserves the full `uint64` range. |
-| `RociaDbError` enum, `match` on variants | One `RociaDbError` class, narrow on `error.kind` | `instanceof` keeps working; `tsc` checks exhaustiveness on the union. |
-| `Result<T>` | a rejected `Promise` | |
-| Drop the last client clone | `client.close()` | No RAII in JavaScript. |
-| `FileTimestamp::system_time()` | `FileTimestamp.toDate()` | `Date` is millisecond-precise; `unixNanos()` keeps nanoseconds in both. |
-| `FileStreamUploadOptions::with_timestamps(c, u)` | `timestamps: { createdAt, updatedAt }` | One field, so one without the other is not representable. |
-| `upload_file_chunked` takes `Stream<Item = io::Result<Bytes>>` | `uploadFileChunked` takes `AsyncIterable<Uint8Array>` | A throwing iterator plays the role of an `Err` item. |
-| `download_file_stream` → `Streaming<DownloadResponse>` | `downloadFileStream` → `AsyncIterableIterator<Uint8Array>` | Chunks directly. |
-| `download_file_verified_to(.., &mut impl AsyncWrite)` | `downloadFileVerifiedTo(.., Writable \| WritableStream)` | |
-| `tls_config(ClientTlsConfig)` | `tlsConfig(grpc.ChannelCredentials)` | |
-| `build_with_channel(Channel)` | `buildWithChannel(grpc.Channel)` | `maxDecodingMessageSize` cannot apply there: grpc-js reads it from the channel. |
-| `TokenManager::new(http, url, id, secret)` | `TokenManager.create(credentials, options?)` | |
-| `SecretString` for secrets | plain `string` | JavaScript has no zeroizing string; the SDK still never logs one. |
-| Generated module private | `@rocia/rociadb-sdk/proto` subpath | Kept, outside semver. |
-
 ## Development
 
 ```bash
@@ -519,7 +485,11 @@ which drives the real client against an in-process gRPC server and a mock OAuth2
 identity provider (`src/test/support/`), both bound to `127.0.0.1` — nothing
 needs to be installed or running.
 
-`proto/upstream/v1/upstream.proto` is mirrored byte for byte from the Rust SDK;
-change it there first. See [`CHANGELOG.md`](CHANGELOG.md) when upgrading.
+`proto/upstream/v1/upstream.proto` is never edited here: it is copied byte for
+byte from [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks) for the
+version in `proto/CONTRACT`, and `npm run check:proto` (also run in CI) fails if
+the copy drifts. To adopt a new server contract, update `proto/CONTRACT`, copy
+the matching file, and run the check. See [`CHANGELOG.md`](CHANGELOG.md) when
+upgrading.
 
 Copyright 2026 RociaDB SAS. Licensed under Apache-2.0.
