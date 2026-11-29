@@ -131,7 +131,9 @@ gone, and the table below maps every one of them.
 - Builder settings: `requestTimeout(ms)` (a per-attempt deadline on every unary
   RPC), `tlsConfig(credentials)`, `http2KeepAlive(intervalMs, timeoutMs)`,
   `maxDecodingMessageSize(bytes)`, `maxFileBytes(bytes)` (5 GiB by default), and
-  `buildWithChannel(channel)`.
+  `buildWithChannel(channel)`. grpc-js reads the decoding limit from the channel,
+  so `buildWithChannel` refuses a `maxDecodingMessageSize` with `kind: "config"`
+  rather than ignoring it: set `grpc.max_receive_message_length` on the channel.
 - Token handling for streaming calls: every upload and download refreshes first
   when less than five seconds of the token's lifetime is left; `uploadFile` and
   the call opening a download retry once on `UNAUTHENTICATED`, `uploadFile`
@@ -174,6 +176,11 @@ gone, and the table below maps every one of them.
   `RociaDbClient.connect`, `invalidateToken`, `fetchOAuthToken`,
   `TokenManager.initialize` / `invalidate`, the `signal` parameters of `putNode`,
   `getNode` and `addEdge`, and the types listed in the migration table.
+- **The `@rocia/rociadb-sdk/proto` subpath export.** It exposed the raw
+  generated message shapes and service clients, outside semver. The contract is
+  now public in [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks)
+  (`proto/v1.0.0/rocia.proto`): a caller who needs raw gRPC types generates them
+  from that file.
 
 ## [1.0.0]
 

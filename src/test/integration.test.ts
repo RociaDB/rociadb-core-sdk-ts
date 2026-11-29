@@ -518,6 +518,15 @@ describe("without auth", () => {
     assert.ok((await onChannel.listTenants()).items.includes(T));
     onChannel.close();
     assert.notEqual(channel.getConnectivityState(false), grpc.connectivityState.SHUTDOWN);
+    await assert.rejects(
+      new RociaDbBuilder().disableAuth().maxDecodingMessageSize(16 * 1024 * 1024).buildWithChannel(channel),
+      (error: unknown) => {
+        assert.ok(error instanceof RociaDbError);
+        assert.equal(error.kind, "config");
+        assert.match(error.message, /grpc\.max_receive_message_length/);
+        return true;
+      },
+    );
     channel.close();
   });
 });

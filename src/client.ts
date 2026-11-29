@@ -189,8 +189,9 @@ export class RociaDbBuilder {
    * Set the largest single protobuf message the client will decode, in bytes. Left
    * unset, grpc-js' own default of 4 MiB applies. Raise it when one document, or one page
    * of documents, can exceed that. It is a memory bound: raise it to what your data
-   * needs. It cannot apply to {@link buildWithChannel}: grpc-js reads it from the
-   * channel, so set `grpc.max_receive_message_length` on yours.
+   * needs. It cannot apply to {@link buildWithChannel} — grpc-js reads it from the
+   * channel — so there it is refused with `kind: "config"`: set
+   * `grpc.max_receive_message_length` on the channel you create instead.
    */
   maxDecodingMessageSize(bytes: number): this {
     this.#maxDecodingMessageSize = bytes;
@@ -264,10 +265,17 @@ export class RociaDbBuilder {
    * Build a client on a channel the caller already has (a custom resolver, a Unix socket,
    * an in-process test server), skipping host validation and dialing. Authentication is
    * set up exactly as in {@link build}; `requestTimeout` and `maxFileBytes` still apply.
-   * The TLS, keep-alive and message-size settings belong to the channel and are not
-   * applied. {@link RociaDbClient.close} leaves a caller's channel open.
+   * The TLS and keep-alive settings belong to the channel and are not applied. A
+   * {@link maxDecodingMessageSize} is refused with `kind: "config"`, because grpc-js only
+   * reads that limit from the channel: set `grpc.max_receive_message_length` on yours.
+   * {@link RociaDbClient.close} leaves a caller's channel open.
    */
   async buildWithChannel(channel: grpc.ChannelInterface): Promise<RociaDbClient> {
+    if (this.#maxDecodingMessageSize !== undefined) {
+      throw configError(
+        "maxDecodingMessageSize cannot apply to a caller-supplied channel: grpc-js reads the limit from the channel, so create it with the \"grpc.max_receive_message_length\" option instead",
+      );
+    }
     const host = this.#host ?? "<caller-supplied channel>";
     debug("building rocia db client on a caller-supplied channel", { host, auth_enabled: this.#auth.enabled });
     const settings = this.#resolveSettings();

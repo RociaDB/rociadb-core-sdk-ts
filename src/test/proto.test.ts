@@ -58,15 +58,12 @@ test("the loaded package exposes every RPC on its generated clients", () => {
   assert.deepEqual(methods(services.TenantService), ["ListTenants"]);
 });
 
-test("package.json exposes the raw protobuf types under ./proto, and the build outputs exist", async () => {
+test("package.json exports the package root only: the generated protobuf module stays internal", async () => {
   const pkg = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8")) as {
     version: string;
     exports: Record<string, { types?: string; import?: string }>;
   };
   assert.equal(pkg.version, "2.0.0");
-  const proto = pkg.exports["./proto"];
-  assert.equal(proto?.types, "./dist/proto.d.ts");
-  assert.equal(proto?.import, "./dist/proto.js");
-  assert.ok(existsSync(join(packageRoot, "dist", "proto.js")));
-  assert.ok(existsSync(join(packageRoot, "dist", "proto.d.ts")));
+  assert.deepEqual(Object.keys(pkg.exports), ["."]);
+  assert.ok(existsSync(join(packageRoot, "dist", "proto.js")), "the client still loads it internally");
 });

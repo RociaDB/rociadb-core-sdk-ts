@@ -29,7 +29,6 @@ Upgrading from 1.x? See [`CHANGELOG.md`](CHANGELOG.md) for the migration table.
 - [Files](#files)
 - [Tenants](#tenants)
 - [Transport and TLS](#transport-and-tls)
-- [Raw protobuf access](#raw-protobuf-access)
 - [Development](#development)
 
 ## Installation
@@ -461,16 +460,10 @@ string or fragment is a `kind: "config"` error rather than silently dropped. TLS
 only applies to an `https://` host. `buildWithChannel(channel)` builds a client
 on a `grpc.Channel` you created (a custom resolver, a Unix socket, an
 in-process test server): auth, `requestTimeout` and `maxFileBytes` still apply,
-the channel's own settings stand, and `close()` leaves it open.
-
-## Raw protobuf access
-
-The generated message shapes and service client interfaces are exported under
-the `@rocia/rociadb-sdk/proto` subpath (`loadRociaPackage`,
-`createServiceClients`, and the request/response interfaces), for a caller who
-needs a custom gRPC client against the same `.proto`. That subpath is **not**
-covered by semantic versioning: it reflects `@grpc/proto-loader`'s output and
-can change in any release.
+the channel's own settings stand, and `close()` leaves it open. Set the message
+size limit on that channel (`grpc.max_receive_message_length`):
+`maxDecodingMessageSize` is refused there with `kind: "config"`, since grpc-js
+only reads it from the channel.
 
 ## Development
 
@@ -491,5 +484,10 @@ version in `proto/CONTRACT`, and `npm run check:proto` (also run in CI) fails if
 the copy drifts. To adopt a new server contract, update `proto/CONTRACT`, copy
 the matching file, and run the check. See [`CHANGELOG.md`](CHANGELOG.md) when
 upgrading.
+
+Version numbers follow the policy shared by every RociaDB SDK, in
+[`rociadb-sdks/VERSIONING.md`](https://github.com/RociaDB/rociadb-sdks/blob/main/VERSIONING.md):
+`MAJOR.MINOR` names a feature set defined there, and a `PATCH` release carries
+fixes only — never an addition or a change in behaviour.
 
 Copyright 2026 RociaDB SAS. Licensed under Apache-2.0.
