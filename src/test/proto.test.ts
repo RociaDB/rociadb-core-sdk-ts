@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { loadRociaPackage } from "../proto.js";
 
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -10,9 +12,10 @@ async function packagedProto(): Promise<string> {
   return readFile(join(packageRoot, "proto", "upstream", "v1", "upstream.proto"), "utf8");
 }
 
-test("the packaged protobuf exposes all twenty-two RPCs", async () => {
+test("the packaged protobuf exposes all twenty-three RPCs, GetEdge included", async () => {
   const proto = await packagedProto();
-  assert.equal(proto.match(/^\s*rpc\s/gm)?.length, 22);
+  assert.equal(proto.match(/^\s*rpc\s/gm)?.length, 23);
+  assert.match(proto, /^\s*rpc GetEdge\(GetEdgeRequest\) returns \(GetEdgeResponse\);/m);
 });
 
 test("the packaged protobuf declares the four services", async () => {
@@ -21,33 +24,49 @@ test("the packaged protobuf declares the four services", async () => {
   assert.deepEqual(services, ["DocumentService", "GraphService", "FileService", "TenantService"]);
 });
 
-test("the packaged protobuf exposes every listing RPC", async () => {
+test("the packaged protobuf carries the rocia-db 1.0.0 contract", async () => {
   const proto = await packagedProto();
-  for (const rpc of [
+  assert.match(proto, /optional uint32 limit = 1;/);
+  assert.equal(proto.match(/repeated string ids = 4;/g)?.length, 3);
+  assert.match(proto, /string created_at = 9;\s*string updated_at = 10;/);
+});
+
+test("the loaded package exposes every RPC on its generated clients", () => {
+  const services = loadRociaPackage().rocia.v1;
+  const methods = (service: { service: Record<string, unknown> }): string[] => Object.keys(service.service).sort();
+  assert.deepEqual(methods(services.DocumentService), [
+    "DeleteDoc",
+    "FindByField",
+    "GetDoc",
     "ListCollections",
+    "ListDoc",
+    "PutDoc",
+    "QueryDoc",
+  ]);
+  assert.deepEqual(methods(services.GraphService), [
+    "AddEdge",
+    "DeleteEdge",
+    "GetEdge",
+    "GetNode",
     "ListGraphs",
     "ListNodes",
-    "ListBuckets",
-    "ListFiles",
-    "ListTenants",
-  ]) {
-    assert.match(proto, new RegExp(`^\\s*rpc ${rpc}\\(`, "m"), `missing rpc ${rpc}`);
-  }
+    "NeighborsIn",
+    "NeighborsOut",
+    "PutNode",
+  ]);
+  assert.deepEqual(methods(services.FileService), ["Delete", "Download", "ListBuckets", "ListFiles", "Stat", "Upload"]);
+  assert.deepEqual(methods(services.TenantService), ["ListTenants"]);
 });
 
-test("package.json exposes the raw generated protobuf types under a \"./proto\" subpath export", async () => {
+test("package.json exposes the raw protobuf types under ./proto, and the build outputs exist", async () => {
   const pkg = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8")) as {
-    exports: Record<string, { types?: string; import?: string } | string>;
+    version: string;
+    exports: Record<string, { types?: string; import?: string }>;
   };
-  const protoExport = pkg.exports["./proto"];
-  assert.ok(protoExport && typeof protoExport === "object", "\"./proto\" must be an exports subpath entry");
-  assert.equal(protoExport.types, "./dist/proto.d.ts");
-  assert.equal(protoExport.import, "./dist/proto.js");
-});
-
-test("the \"./proto\" subpath export's build outputs actually exist after `npm run build`", async () => {
-  // A dangling exports entry that points at files the build never produces would break
-  // for every consumer of `@rocia/rociadb-sdk/proto`; this fails loudly instead.
-  await assert.doesNotReject(readFile(join(packageRoot, "dist", "proto.js"), "utf8"));
-  await assert.doesNotReject(readFile(join(packageRoot, "dist", "proto.d.ts"), "utf8"));
+  assert.equal(pkg.version, "2.0.0");
+  const proto = pkg.exports["./proto"];
+  assert.equal(proto?.types, "./dist/proto.d.ts");
+  assert.equal(proto?.import, "./dist/proto.js");
+  assert.ok(existsSync(join(packageRoot, "dist", "proto.js")));
+  assert.ok(existsSync(join(packageRoot, "dist", "proto.d.ts")));
 });

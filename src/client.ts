@@ -1,542 +1,788 @@
 import * as grpc from "@grpc/grpc-js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { TokenManager } from "./auth.js";
+import { inspect } from "node:util";
+import { DEFAULT_TOKEN_REQUEST_TIMEOUT_MS, TokenManager, type TokenRefreshGuard } from "./auth.js";
+import { configError, decodeError, ioError, RociaDbError } from "./errors.js";
 import {
-  createServiceClients,
-  type AddEdgeRequest,
-  type DeleteDocRequest,
-  type DeleteEdgeRequest,
-  type DeleteRequest,
-  type DocumentListResponse,
-  type DownloadRequest,
-  type FileServiceClient,
-  type FindByFieldRequest,
-  type GetDocRequest,
-  type GetNodeRequest,
-  type GraphServiceClient,
-  type ListBucketsRequest,
-  type ListCollectionsRequest,
-  type ListDocRequest,
-  type ListFilesRequest,
-  type ListGraphsRequest,
-  type ListNodesRequest,
-  type ListTenantsRequest,
-  type NeighborsInRequest,
-  type NeighborsOutRequest,
-  type NeighborsResponse,
-  type PutDocRequest,
-  type PutNodeRequest,
-  type QueryDocRequest,
-  type StatRequest,
-  type TenantServiceClient,
-  type UploadRequest,
-  type DocumentServiceClient,
-} from "./proto.js";
+  chunkSinkFor,
+  chunkUploadRequests,
+  DEFAULT_MAX_FILE_BYTES,
+  rechunkUploadRequests,
+  requireChecksum,
+  resolveChecksum,
+  toWireUploadRequests,
+  uploadMetadata,
+  validateFileSize,
+  VerifiedDownload,
+  type ChunkSink,
+} from "./files.js";
+import { debug, warn } from "./log.js";
+import * as wire from "./proto.js";
+import { retryWith } from "./retry.js";
+import { FileTimestamp } from "./timestamp.js";
 import type {
   ClientCredentials,
   CollectionInfo,
   DocumentPage,
-  DocumentQuery,
+  DocumentQueryFilter,
+  DocumentQuerySort,
+  DocumentWriteOptions,
+  DownloadWriter,
+  Edge,
   EdgeInput,
   FileMetadata,
-  FileStreamUpload,
+  FileStreamUploadOptions,
   FileUploadOptions,
   Neighbor,
   NeighborNode,
   NodeInput,
   Page,
-  PageOptions,
-  RawUploadMessage,
-  RociaDbClientOptions,
+  RetryPolicy,
+  UploadRequest,
+  WriteOptions,
 } from "./types.js";
-import { RociaDbError } from "./types.js";
 import {
   CONCURRENT_REQUESTS,
   DEFAULT_PAGE_SIZE,
   decodeJson,
   encodeJson,
+  groupPreservingOrder,
   mapConcurrent,
-  optionalCursor,
+  nonEmpty,
+  pageRequest,
+  parseUint64,
   rpcError,
-  unary,
 } from "./utils.js";
 
+const DEFAULT_HOST = "http://127.0.0.1:50051";
+/** Connect timeout applied when {@link RociaDbBuilder.connectTimeout} is never called. */
+export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+/**
+ * How much of the cached token's lifetime must be left for a streaming call to start
+ * without refreshing first. A server validates the bearer token once, when it accepts the
+ * call, so this only has to cover the gap between reading the token and the server
+ * checking it.
+ */
+const STREAMING_TOKEN_REFRESH_MARGIN_MS = 5_000;
+/** Page size used while walking every neighbor page. */
+const NEIGHBOR_PAGE_SIZE = 50;
+const UPLOAD_OPERATION = "failed to upload file";
+const DOWNLOAD_OPERATION = "failed to start file download";
+const DOWNLOAD_STREAM_OPERATION = "file download stream failed";
 const QUERY_OPERATORS = { eq: 1, in: 2, contains: 3 } as const;
 const SORT_DIRECTIONS = { asc: 1, desc: 2 } as const;
 
-/**
- * Size of every upload message this SDK emits, except the last one. This is the
- * server's per-message ceiling (server.rs `CHUNK_SIZE`); a larger message is refused with
- * `INVALID_ARGUMENT`, so sending exactly this much is the fewest messages a file can take.
- * It is also the only chunk size safe against a server older than `1.0.0-rc.16`, which
- * reassembled a download from a guessed chunk count instead of the recorded `size_bytes`.
- */
-const UPLOAD_CHUNK_BYTES = 1_048_576; // 1 MiB
-/** Server default `limits.max_file_bytes`; checked client-side to fail fast. */
-const MAX_FILE_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB
-/** SHA-256 digest length the server requires ("checksum must be 32 bytes (sha256)"). */
-const CHECKSUM_BYTES = 32;
-/**
- * Default connect deadline applied when {@link RociaDbBuilder.connectTimeout} is never
- * called and {@link RociaDbClientOptions.connectTimeoutMs} is omitted.
- */
-export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+type AuthConfig =
+  | { enabled: true; tokenUrl?: string; clientId?: string; clientSecret?: string }
+  | { enabled: false };
 
-interface Services {
-  documents: DocumentServiceClient;
-  graph: GraphServiceClient;
-  files: FileServiceClient;
-  tenants: TenantServiceClient;
+interface ClientInit {
+  services: wire.ServiceClients;
+  /** The channel the SDK created and so must close, or `undefined` for a caller's channel. */
+  ownedChannel?: grpc.ChannelInterface;
+  host: string;
+  requestTimeoutMs?: number;
+  maxFileBytes: bigint;
+  tokenManager?: TokenManager;
+  refreshGuard?: TokenRefreshGuard;
 }
 
-type NeighborDirection = "out" | "in";
+let createClient: (init: ClientInit) => RociaDbClient;
 
-/** Fluent builder for a connected {@link RociaDbClient}. */
+/**
+ * Builder for {@link RociaDbClient}.
+ *
+ * Every setter stores its value and returns the builder, so a configuration is one chain;
+ * nothing is validated until {@link build}, which can be called more than once to produce
+ * several clients. Durations are in milliseconds.
+ */
 export class RociaDbBuilder {
-  #host = "http://127.0.0.1:50051";
-  #auth: ClientCredentials | false | undefined;
-  #connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS;
+  #host: string | undefined = DEFAULT_HOST;
+  #auth: AuthConfig = { enabled: true };
+  #connectTimeoutMs?: number;
+  #requestTimeoutMs?: number;
+  #tlsCredentials?: grpc.ChannelCredentials;
+  #http2KeepAlive?: { intervalMs: number; timeoutMs: number };
+  #maxDecodingMessageSize?: number;
+  #maxFileBytes?: bigint;
 
-  /** Set the gRPC endpoint. The URL scheme selects insecure HTTP or TLS. */
+  /**
+   * Set the upstream host, for example `http://127.0.0.1:50051` (the default). Only a
+   * scheme, host and port are accepted; a path, query string or fragment is rejected by
+   * {@link build} rather than silently dropped. `https://` selects TLS.
+   */
   host(host: string): this {
     this.#host = host;
     return this;
   }
 
-  /** Configure OAuth2 client credentials instead of reading environment variables. */
-  authClientCredentials(
-    tokenUrl: string,
-    clientId: string,
-    clientSecret: string,
-    refreshSkewMs?: number,
-  ): this {
-    this.#auth = { tokenUrl, clientId, clientSecret, refreshSkewMs };
+  /**
+   * Configure OAuth2 client credentials, overriding the `AUTH_TOKEN_URL`,
+   * `AUTH_CLIENT_ID` and `AUTH_CLIENT_SECRET` environment variables {@link build} would
+   * otherwise read.
+   */
+  authClientCredentials(tokenUrl: string, clientId: string, clientSecret: string): this {
+    this.#auth = { enabled: true, tokenUrl, clientId, clientSecret };
     return this;
   }
 
-  /** Disable authorization metadata. Intended only for controlled environments. */
+  /**
+   * Send no `authorization` metadata. For a controlled local or test deployment only:
+   * {@link build} warns when it takes effect.
+   */
   disableAuth(): this {
-    this.#auth = false;
+    this.#auth = { enabled: false };
     return this;
   }
 
-  /** Set the deadline used while waiting for every gRPC service. */
+  /**
+   * Set the deadline for connecting to the upstream host. Defaults to 10 000 ms; zero is
+   * rejected by {@link build}.
+   */
   connectTimeout(timeoutMs: number): this {
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      throw new RociaDbError("Connect timeout must be greater than zero", { kind: "connection" });
-    }
     this.#connectTimeoutMs = timeoutMs;
     return this;
   }
 
-  /** Fetch the initial token, connect to the services, and return the client. */
+  /**
+   * Set a deadline for every unary RPC. Opt-in, with no default; zero is rejected by
+   * {@link build}. An expired deadline fails the call with a `kind: "status"` error whose
+   * `code` is `DEADLINE_EXCEEDED`, and the server is told the deadline so it can abandon
+   * the work.
+   *
+   * The deadline is **per attempt**: the retry after an `UNAUTHENTICATED` gets a fresh
+   * one, as does every attempt {@link RociaDbClient.retry} makes. File transfers are
+   * deliberately **not** covered — not the uploads, not the downloads (the `statFile` a
+   * verified download makes first is a unary RPC and is covered). A transfer's duration
+   * is a property of its data rate; bound one with an `AbortSignal.timeout` of your own.
+   */
+  requestTimeout(timeoutMs: number): this {
+    this.#requestTimeoutMs = timeoutMs;
+    return this;
+  }
+
+  /**
+   * Replace the TLS credentials used for an `https://` host. Without this,
+   * `grpc.credentials.createSsl()` is used — Node.js' bundled root certificates. Supply
+   * your own for a private CA or mTLS (`grpc.credentials.createSsl(rootCerts, key,
+   * cert)`). **TLS only applies to an `https://` host**: an `http://` host stays
+   * plaintext whatever is set here. No effect on {@link buildWithChannel}.
+   */
+  tlsConfig(credentials: grpc.ChannelCredentials): this {
+    this.#tlsCredentials = credentials;
+    return this;
+  }
+
+  /**
+   * Send HTTP/2 keep-alive pings every `intervalMs`, closing the connection when one goes
+   * `timeoutMs` unanswered, including while no RPC is in flight. Off by default. Turn it
+   * on for a connection held open through something that reaps idle flows (a NAT, a
+   * firewall, a load balancer). No effect on {@link buildWithChannel}.
+   */
+  http2KeepAlive(intervalMs: number, timeoutMs: number): this {
+    this.#http2KeepAlive = { intervalMs, timeoutMs };
+    return this;
+  }
+
+  /**
+   * Set the largest single protobuf message the client will decode, in bytes. Left
+   * unset, grpc-js' own default of 4 MiB applies. Raise it when one document, or one page
+   * of documents, can exceed that. It is a memory bound: raise it to what your data
+   * needs. Unlike the Rust SDK, this cannot apply to {@link buildWithChannel}: grpc-js
+   * reads it from the channel, so set `grpc.max_receive_message_length` on yours.
+   */
+  maxDecodingMessageSize(bytes: number): this {
+    this.#maxDecodingMessageSize = bytes;
+    return this;
+  }
+
+  /**
+   * Set the largest file {@link RociaDbClient.uploadFile} and
+   * {@link RociaDbClient.uploadFileChunked} will send, in bytes. Defaults to 5 GiB, the
+   * default of the server setting it mirrors (`limits.max_file_bytes`). It only mirrors
+   * it — the server always has the final say — so set it below the server's limit to turn
+   * an oversized upload into an immediate local `kind: "validation"` error. Zero is
+   * rejected by {@link build}. {@link RociaDbClient.uploadFileStream} validates nothing.
+   */
+  maxFileBytes(bytes: bigint | number): this {
+    this.#maxFileBytes = BigInt(bytes);
+    return this;
+  }
+
+  /**
+   * Connect, fetch the first token, and return the client.
+   *
+   * With auth enabled, a background refresh then keeps the token fresh, every unary RPC
+   * refreshes and retries once on `UNAUTHENTICATED`, and every streaming call refreshes
+   * first when its token is nearly expired.
+   *
+   * Fails with `kind: "config"` for a configuration mistake (detected before any socket
+   * is opened), `"connection"` when the dial fails, and `"auth"` when the IdP does.
+   */
   async build(): Promise<RociaDbClient> {
-    return RociaDbClient.connect({
-      host: this.#host,
-      auth: this.#auth ?? credentialsFromEnvironment(),
-      connectTimeoutMs: this.#connectTimeoutMs,
+    const host = this.#host;
+    if (!host) throw configError("missing upstream host");
+    const endpoint = endpointFromHost(host);
+    const connectTimeoutMs = resolveTimeout(this.#connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS, "connect timeout");
+    const settings = this.#resolveSettings();
+    const options: grpc.ChannelOptions = {};
+    if (this.#http2KeepAlive) {
+      options["grpc.keepalive_time_ms"] = resolveTimeout(this.#http2KeepAlive.intervalMs, "keep-alive interval");
+      options["grpc.keepalive_timeout_ms"] = resolveTimeout(this.#http2KeepAlive.timeoutMs, "keep-alive timeout");
+      options["grpc.keepalive_permit_without_calls"] = 1;
+    }
+    if (this.#maxDecodingMessageSize !== undefined) {
+      const size = this.#maxDecodingMessageSize;
+      if (!Number.isInteger(size) || size <= 0) {
+        throw configError("max decoding message size must be a positive integer");
+      }
+      options["grpc.max_receive_message_length"] = size;
+    }
+    debug("building rocia db client", { host, auth_enabled: this.#auth.enabled });
+    const credentials = endpoint.tls ? (this.#tlsCredentials ?? grpc.credentials.createSsl()) : grpc.credentials.createInsecure();
+    const channel = new grpc.Channel(endpoint.address, credentials, options);
+    const services = wire.createServiceClients(endpoint.address, credentials, { ...options, channelOverride: channel });
+    try {
+      await waitForReady(services.documents, connectTimeoutMs);
+    } catch (cause) {
+      channel.close();
+      throw new RociaDbError(`failed to connect to upstream: ${cause instanceof Error ? cause.message : String(cause)}`, {
+        kind: "connection",
+        cause,
+      });
+    }
+    try {
+      return await this.#finish(services, channel, host, settings);
+    } catch (error) {
+      channel.close();
+      throw error;
+    }
+  }
+
+  /**
+   * Build a client on a channel the caller already has (a custom resolver, a Unix socket,
+   * an in-process test server), skipping host validation and dialing. Authentication is
+   * set up exactly as in {@link build}; `requestTimeout` and `maxFileBytes` still apply.
+   * The TLS, keep-alive and message-size settings belong to the channel and are not
+   * applied. {@link RociaDbClient.close} leaves a caller's channel open.
+   */
+  async buildWithChannel(channel: grpc.ChannelInterface): Promise<RociaDbClient> {
+    const host = this.#host ?? "<caller-supplied channel>";
+    debug("building rocia db client on a caller-supplied channel", { host, auth_enabled: this.#auth.enabled });
+    const settings = this.#resolveSettings();
+    const services = wire.createServiceClients(channel.getTarget(), grpc.credentials.createInsecure(), {
+      channelOverride: channel,
+    });
+    return this.#finish(services, undefined, host, settings);
+  }
+
+  #resolveSettings(): { requestTimeoutMs?: number; maxFileBytes: bigint; credentials?: ClientCredentials } {
+    const requestTimeoutMs =
+      this.#requestTimeoutMs === undefined ? undefined : resolveTimeout(this.#requestTimeoutMs, "request timeout");
+    const maxFileBytes = this.#maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+    if (maxFileBytes <= 0n) throw configError("max file bytes must be greater than zero");
+    return { requestTimeoutMs, maxFileBytes, credentials: this.#auth.enabled ? this.#credentials() : undefined };
+  }
+
+  #credentials(): ClientCredentials {
+    const auth = this.#auth as Extract<AuthConfig, { enabled: true }>;
+    const tokenUrl = auth.tokenUrl ?? process.env.AUTH_TOKEN_URL;
+    if (!tokenUrl) throw configError("missing auth token url (set AUTH_TOKEN_URL)");
+    const clientId = auth.clientId ?? process.env.AUTH_CLIENT_ID;
+    if (!clientId) throw configError("missing auth client id (set AUTH_CLIENT_ID)");
+    const clientSecret = auth.clientSecret ?? process.env.AUTH_CLIENT_SECRET;
+    if (!clientSecret) throw configError("missing auth client secret (set AUTH_CLIENT_SECRET)");
+    return { tokenUrl, clientId, clientSecret };
+  }
+
+  async #finish(
+    services: wire.ServiceClients,
+    ownedChannel: grpc.ChannelInterface | undefined,
+    host: string,
+    settings: { requestTimeoutMs?: number; maxFileBytes: bigint; credentials?: ClientCredentials },
+  ): Promise<RociaDbClient> {
+    let tokenManager: TokenManager | undefined;
+    let refreshGuard: TokenRefreshGuard | undefined;
+    if (settings.credentials) {
+      debug("initializing upstream token manager", { host });
+      tokenManager = await TokenManager.create(settings.credentials, {
+        requestTimeoutMs: DEFAULT_TOKEN_REQUEST_TIMEOUT_MS,
+      });
+      const interval = tokenManager.refreshInterval();
+      debug("starting background token refresh", { host, refresh_interval_ms: interval });
+      refreshGuard = tokenManager.spawnRefresh(interval);
+    } else {
+      warn("building rocia db client with auth disabled", { host });
+    }
+    return createClient({
+      services,
+      ownedChannel,
+      host,
+      requestTimeoutMs: settings.requestTimeoutMs,
+      maxFileBytes: settings.maxFileBytes,
+      tokenManager,
+      refreshGuard,
     });
   }
 }
 
 /**
- * Connected client covering the RociaDB document, graph, file, and tenant services.
- * Reuse one instance and call {@link close} during graceful shutdown.
+ * Client for the RociaDB document, graph, file and tenant services.
+ *
+ * Build one with {@link RociaDbBuilder}, share it, and call {@link close} on shutdown.
+ * Every method is safe to call concurrently. `util.inspect` reports the host and whether
+ * auth is enabled — never a token, a client id or a secret.
  */
 export class RociaDbClient {
-  readonly #services: Services;
+  readonly #services: wire.ServiceClients;
+  readonly #ownedChannel?: grpc.ChannelInterface;
+  readonly #host: string;
+  readonly #requestTimeoutMs?: number;
+  readonly #maxFileBytes: bigint;
   readonly #tokenManager?: TokenManager;
+  readonly #refreshGuard?: TokenRefreshGuard;
 
-  private constructor(services: Services, tokenManager?: TokenManager) {
-    this.#services = services;
-    this.#tokenManager = tokenManager;
+  static {
+    createClient = (init) => new RociaDbClient(init);
   }
 
-  /** Connect without using the fluent builder. Authentication is enabled by default. */
-  static async connect(options: RociaDbClientOptions = {}): Promise<RociaDbClient> {
-    const endpoint = endpointFromHost(options.host ?? "http://127.0.0.1:50051");
-    const auth = options.auth === undefined ? credentialsFromEnvironment() : options.auth;
-    const tokenManager = auth === false ? undefined : new TokenManager(auth);
-    await tokenManager?.initialize();
-    let services: Services | undefined;
-    const timeout = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-    try {
-      const connectedServices = createServiceClients(endpoint.address, endpoint.credentials);
-      services = connectedServices;
-      await Promise.all(
-        Object.values(connectedServices).map(
-          (client) =>
-            new Promise<void>((resolve, reject) => {
-              client.waitForReady(Date.now() + timeout, (error) =>
-                error ? reject(error) : resolve(),
-              );
-            }),
-        ),
-      );
-    } catch (cause) {
-      if (services) {
-        for (const client of Object.values(services)) client.close();
-      }
-      throw new RociaDbError("Failed to connect to RociaDB", { kind: "connection", cause });
-    }
-    if (!services) {
-      throw new RociaDbError("RociaDB services were not initialized", { kind: "connection" });
-    }
-    return new RociaDbClient(services, tokenManager);
+  private constructor(init: ClientInit) {
+    this.#services = init.services;
+    this.#ownedChannel = init.ownedChannel;
+    this.#host = init.host;
+    this.#requestTimeoutMs = init.requestTimeoutMs;
+    this.#maxFileBytes = init.maxFileBytes;
+    this.#tokenManager = init.tokenManager;
+    this.#refreshGuard = init.refreshGuard;
   }
 
-  /** Close the underlying gRPC channels. The instance must not be reused afterward. */
-  close(): void {
-    for (const client of Object.values(this.#services)) client.close();
+  [inspect.custom](): string {
+    return `RociaDbClient { host: ${JSON.stringify(this.#host)}, authEnabled: ${this.#tokenManager !== undefined} }`;
   }
 
   /**
-   * Force the next request to fetch a fresh bearer token, discarding the cached one.
-   *
-   * Call this after catching a {@link RociaDbError} whose `reason` is `"unauthenticated"`
-   * (or `code` is `grpc.status.UNAUTHENTICATED`) before retrying: the server treats that
-   * status as a renewal signal, not a permanent failure — unlike `"permission_denied"`,
-   * which means the token's scope is insufficient and will not be fixed by retrying. A
-   * no-op when the client was built with `disableAuth()`.
+   * Stop the background token refresh and close the channel the client created. A channel
+   * passed to {@link RociaDbBuilder.buildWithChannel} is left open. The client must not be
+   * used afterwards.
    */
-  invalidateToken(): void {
-    this.#tokenManager?.invalidate();
+  close(): void {
+    this.#refreshGuard?.stop();
+    this.#ownedChannel?.close();
   }
 
+  // ---------------------------------------------------------------------------------------
+  // Authentication
+  // ---------------------------------------------------------------------------------------
+
   /**
-   * Force an immediate, blocking refresh of the auth token and wait for the round trip
-   * to complete before resolving.
+   * Refresh the auth token now and wait for it.
    *
-   * Call this after catching a {@link RociaDbError} whose `reason` is `"unauthenticated"`
-   * (or `code` is `grpc.status.UNAUTHENTICATED`), before retrying the call that just
-   * failed — unlike {@link invalidateToken}, which only marks the cached token stale and
-   * lets the next call pay the refresh latency, this eagerly fetches now so the retry
-   * itself does not race a still-in-flight refresh. A no-op resolved immediately when the
-   * client was built with `disableAuth()`.
+   * Rarely needed: every unary RPC already refreshes and retries once on
+   * `UNAUTHENTICATED`, {@link uploadFile} and the call opening a download do too, every
+   * streaming call refreshes first when its token is nearly expired, and a background
+   * task refreshes before expiry. What is left is out-of-band: a revoked token, a
+   * credential rotation, or a {@link uploadFileChunked} / {@link uploadFileStream} that
+   * failed with `UNAUTHENTICATED` (a stream handed over cannot be replayed). A no-op when
+   * auth is disabled.
    */
   async refreshAuthToken(): Promise<void> {
     await this.#tokenManager?.refreshNow();
   }
 
-  /** Create or replace a JSON document. Supply `requestId` when retrying a mutation. */
+  /**
+   * Mark the cached token stale without waiting: wake the background refresh so it
+   * refreshes at the next opportunity. Returns immediately; a no-op when auth is disabled.
+   */
+  invalidateAuthToken(): void {
+    this.#tokenManager?.requestRefresh();
+  }
+
+  /**
+   * Run `operation` and replay it while it fails with `ABORTED` (and `UNAVAILABLE` when
+   * `policy.retryUnavailable` is set), waiting an exponentially increasing, fully jittered
+   * delay between attempts, and rethrow the last error once the attempts run out.
+   *
+   * Build any idempotency key **once, outside the closure**, so every attempt carries the
+   * same one.
+   */
+  async retry<T>(policy: RetryPolicy, operation: () => Promise<T>): Promise<T> {
+    return retryWith(policy, operation);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Documents
+  // ---------------------------------------------------------------------------------------
+
+  /**
+   * Create or replace one document — a **complete replacement**, not a merge: fields the
+   * stored version has and `value` lacks are deleted.
+   *
+   * With `options.nodeBinding`, also upserts the graph node `"{label}:{documentId}"`
+   * carrying `{"collection": .., "id": ..}`. The two writes are **not atomic**: the
+   * document is written first, so a failed node write leaves it without its binding. Both
+   * share one idempotency key, so replaying the whole call is safe.
+   */
   async putDocument(
     tenantId: string,
     collection: string,
     documentId: string,
     value: unknown,
-    requestId = `put_document:${collection}:${randomUUID()}`,
+    options: DocumentWriteOptions = {},
   ): Promise<void> {
-    const request: PutDocRequest = {
+    const requestId = options.requestId ?? `put_document:${collection}:${randomUUID()}`;
+    const binding = options.nodeBinding;
+    // Both payloads are encoded before anything is sent.
+    const nodeRequest: wire.PutNodeRequest | undefined = binding && {
+      tenant_id: tenantId,
+      graph: binding.graph,
+      node_id: `${binding.label}:${documentId}`,
+      json: encodeJson({ collection, id: documentId }, "node json"),
+      request_id: requestId,
+    };
+    const request: wire.PutDocRequest = {
       tenant_id: tenantId,
       collection,
       id: documentId,
-      json: encodeJson(value),
+      json: encodeJson(value, "document json"),
       request_id: requestId,
     };
-    await unary("PutDoc", this.#services.documents.putDoc.bind(this.#services.documents), request, await this.#metadata());
+    debug("upserting document", { tenant_id: tenantId, collection, document_id: documentId, has_node_binding: !!binding });
+    await this.#unary("failed to upsert document", this.#services.documents, this.#services.documents.putDoc, request);
+    if (nodeRequest) {
+      debug("upserting graph node binding for document", {
+        tenant_id: tenantId,
+        collection,
+        document_id: documentId,
+        graph: nodeRequest.graph,
+        node_id: nodeRequest.node_id,
+      });
+      await this.#unary("failed to upsert graph node binding", this.#services.graph, this.#services.graph.putNode, nodeRequest);
+    }
+  }
+
+  /** Fetch one document and decode its JSON. An unknown id is `NOT_FOUND`. */
+  async getDocument<T = unknown>(tenantId: string, collection: string, documentId: string): Promise<T> {
+    debug("loading document", { tenant_id: tenantId, collection, document_id: documentId });
+    const request: wire.GetDocRequest = { tenant_id: tenantId, collection, id: documentId };
+    const response = await this.#unary("failed to load document", this.#services.documents, this.#services.documents.getDoc, request);
+    return decodeJson<T>(response.json, "document");
   }
 
   /**
-   * Create a document and optionally a `label:id` graph node pointing to it.
-   * This composite operation is not transactional: the document is written first.
+   * Delete one document. **Idempotent**: deleting a document that does not exist
+   * succeeds, so a wrong id is not reported — read it first when that matters.
    */
-  async createDocument(
-    tenantId: string,
-    collection: string,
-    documentId: string,
-    value: unknown,
-    options: { nodeLabel?: string; nodeGraph?: string; requestId?: string } = {},
-  ): Promise<void> {
-    if ((options.nodeLabel === undefined) !== (options.nodeGraph === undefined)) {
-      throw new RociaDbError("nodeLabel and nodeGraph must be provided together", {
-        kind: "validation",
-      });
-    }
-    await this.putDocument(tenantId, collection, documentId, value, options.requestId);
-    if (options.nodeLabel && options.nodeGraph) {
-      await this.putNode(
-        tenantId,
-        options.nodeGraph,
-        `${options.nodeLabel}:${documentId}`,
-        { collection, id: documentId },
-      );
-    }
-  }
-
-  /** Fetch and JSON-decode one document into the caller-selected type. */
-  async getDocument<T>(tenantId: string, collection: string, documentId: string): Promise<T> {
-    const request: GetDocRequest = { tenant_id: tenantId, collection, id: documentId };
-    const response = await unary("GetDoc", this.#services.documents.getDoc.bind(this.#services.documents), request, await this.#metadata());
-    return decodeJson<T>(response.json);
-  }
-
-  /** Delete one document. Reuse `requestId` when retrying the same deletion. */
   async deleteDocument(
     tenantId: string,
     collection: string,
     documentId: string,
-    requestId = `delete_document:${collection}:${randomUUID()}`,
+    options: WriteOptions = {},
   ): Promise<void> {
-    const request: DeleteDocRequest = {
+    debug("deleting document", { tenant_id: tenantId, collection, document_id: documentId });
+    const request: wire.DeleteDocRequest = {
       tenant_id: tenantId,
       collection,
       id: documentId,
-      request_id: requestId,
+      request_id: options.requestId ?? `delete_document:${collection}:${randomUUID()}`,
     };
-    await unary("DeleteDoc", this.#services.documents.deleteDoc.bind(this.#services.documents), request, await this.#metadata());
+    await this.#unary("failed to delete document", this.#services.documents, this.#services.documents.deleteDoc, request);
   }
 
-  /** Find documents whose field equals the supplied JSON value. */
-  async findDocumentsByField<T>(
+  /** One page of every document in `collection` (`ListDoc`). Its `totalCount` is free. */
+  async listDocuments<T = unknown>(
     tenantId: string,
     collection: string,
-    field: string,
+    limit?: number,
+    cursor?: string,
+  ): Promise<DocumentPage<T>> {
+    debug("listing documents", { tenant_id: tenantId, collection, limit: limit ?? DEFAULT_PAGE_SIZE, cursor: cursor ?? "" });
+    const request: wire.ListDocRequest = { tenant_id: tenantId, collection, page: pageRequest(limit, cursor) };
+    const response = await this.#unary("failed to list documents", this.#services.documents, this.#services.documents.listDoc, request);
+    return decodeDocumentPage<T>(response, "listed documents");
+  }
+
+  /**
+   * Find documents whose `searchField` equals `value`, serialized to JSON (`FindByField`).
+   * Its `totalCount` is a count over the matching field-index entries.
+   */
+  async searchDocuments<T = unknown>(
+    tenantId: string,
+    collection: string,
+    searchField: string,
     value: unknown,
-    page: PageOptions = {},
+    limit?: number,
+    cursor?: string,
   ): Promise<DocumentPage<T>> {
-    const request: FindByFieldRequest = {
+    debug("searching documents by field", {
       tenant_id: tenantId,
       collection,
-      field,
-      value_json: encodeJson(value),
-      page: pageRequest(page),
+      search_field: searchField,
+      limit: limit ?? DEFAULT_PAGE_SIZE,
+      cursor: cursor ?? "",
+    });
+    const request: wire.FindByFieldRequest = {
+      tenant_id: tenantId,
+      collection,
+      field: searchField,
+      value_json: encodeJson(value, "search value"),
+      page: pageRequest(limit, cursor),
     };
-    const response = await unary("FindByField", this.#services.documents.findByField.bind(this.#services.documents), request, await this.#metadata());
-    return documentPage<T>(response);
+    const response = await this.#unary("failed to search documents", this.#services.documents, this.#services.documents.findByField, request);
+    return decodeDocumentPage<T>(response, "search results");
   }
 
-  /** Return one cursor-based page from a document collection. */
-  async listDocuments<T>(
+  /**
+   * Run a paginated multi-filter query (`QueryDoc`): filters combine with AND, sort levels
+   * apply in order. Its `totalCount` is **expensive** — the server filters the complete
+   * candidate set to know it — so never call this in a loop just for a count.
+   */
+  async queryDocuments<T = unknown>(
     tenantId: string,
     collection: string,
-    page: PageOptions = {},
+    filters: readonly DocumentQueryFilter[],
+    sort: readonly DocumentQuerySort[],
+    limit?: number,
+    cursor?: string,
   ): Promise<DocumentPage<T>> {
-    const request: ListDocRequest = {
+    debug("querying documents", {
       tenant_id: tenantId,
       collection,
-      page: pageRequest(page),
-    };
-    const response = await unary("ListDoc", this.#services.documents.listDoc.bind(this.#services.documents), request, await this.#metadata());
-    return documentPage<T>(response);
-  }
-
-  /** Run a paginated, filtered, and sorted document query. */
-  async queryDocuments<T>(
-    tenantId: string,
-    collection: string,
-    query: DocumentQuery = {},
-  ): Promise<DocumentPage<T>> {
-    const request: QueryDocRequest = {
+      filter_count: filters.length,
+      sort_count: sort.length,
+      limit: limit ?? DEFAULT_PAGE_SIZE,
+      cursor: cursor ?? "",
+    });
+    const request: wire.QueryDocRequest = {
       tenant_id: tenantId,
       collection,
-      filters: (query.filters ?? []).map((filter) => ({
+      filters: filters.map((filter) => ({
         field: filter.field,
         operator: QUERY_OPERATORS[filter.operator],
-        values_json: filter.values.map(encodeJson),
+        values_json: filter.values.map((value) => encodeJson(value, "query filter value")),
       })),
-      sort: (query.sort ?? []).map((sort) => ({
-        field: sort.field,
-        direction: SORT_DIRECTIONS[sort.direction],
-      })),
-      page: pageRequest(query),
+      sort: sort.map((level) => ({ field: level.field, direction: SORT_DIRECTIONS[level.direction] })),
+      page: pageRequest(limit, cursor),
     };
-    const response = await unary("QueryDoc", this.#services.documents.queryDoc.bind(this.#services.documents), request, await this.#metadata());
-    return documentPage<T>(response);
+    const response = await this.#unary("failed to query documents", this.#services.documents, this.#services.documents.queryDoc, request);
+    return decodeDocumentPage<T>(response, "queried documents");
   }
 
-  /** List the collections holding at least one document, with their document counts. */
-  async listCollections(tenantId: string, page: PageOptions = {}): Promise<Page<CollectionInfo>> {
-    const request: ListCollectionsRequest = { tenant_id: tenantId, page: pageRequest(page) };
-    const response = await unary("ListCollections", this.#services.documents.listCollections.bind(this.#services.documents), request, await this.#metadata());
+  /** List the collections holding at least one document, each with its document count. */
+  async listCollections(tenantId: string, limit?: number, cursor?: string): Promise<Page<CollectionInfo>> {
+    debug("listing collections", { tenant_id: tenantId, limit: limit ?? DEFAULT_PAGE_SIZE, cursor: cursor ?? "" });
+    const request: wire.ListCollectionsRequest = { tenant_id: tenantId, page: pageRequest(limit, cursor) };
+    const response = await this.#unary("failed to list collections", this.#services.documents, this.#services.documents.listCollections, request);
     return {
-      items: response.collections.map((collection) => ({
-        collection: collection.collection,
-        count: parseUint64(collection.count, "collection document count"),
+      items: response.collections.map((info) => ({
+        collection: info.collection,
+        count: parseUint64(info.count, "collection document count"),
       })),
-      nextCursor: optionalCursor(response.page?.next_cursor),
+      nextCursor: nonEmpty(response.page?.next_cursor),
     };
   }
 
-  /** List the graph names holding at least one node. */
-  async listGraphs(tenantId: string, page: PageOptions = {}): Promise<Page<string>> {
-    const request: ListGraphsRequest = { tenant_id: tenantId, page: pageRequest(page) };
-    const response = await unary("ListGraphs", this.#services.graph.listGraphs.bind(this.#services.graph), request, await this.#metadata());
-    return { items: response.graphs, nextCursor: optionalCursor(response.page?.next_cursor) };
-  }
+  // ---------------------------------------------------------------------------------------
+  // Graph
+  // ---------------------------------------------------------------------------------------
 
-  /** Return one cursor-based page of node IDs stored in one graph. */
-  async listNodes(tenantId: string, graph: string, page: PageOptions = {}): Promise<Page<string>> {
-    const request: ListNodesRequest = { tenant_id: tenantId, graph, page: pageRequest(page) };
-    const response = await unary("ListNodes", this.#services.graph.listNodes.bind(this.#services.graph), request, await this.#metadata());
-    return { items: response.node_ids, nextCursor: optionalCursor(response.page?.next_cursor) };
+  /** Fetch one node's properties and decode them. An unknown node is `NOT_FOUND`. */
+  async getNode<T = unknown>(tenantId: string, graph: string, nodeId: string): Promise<T> {
+    return this.#getNode<T>(tenantId, graph, nodeId, "failed to load node", "node json");
   }
 
   /**
-   * Create or replace one graph node using its complete node ID.
-   *
-   * `signal`, when supplied, cancels the in-flight RPC if it aborts — used internally by
-   * {@link putNodes} to cancel a batch's other already-dispatched calls as soon as one
-   * fails; most callers invoking this directly have no need to pass it.
+   * Fetch one edge: its endpoints, label and decoded properties. An unknown edge is
+   * `NOT_FOUND`. The result has the same fields {@link addEdge} takes, so it can be
+   * written back directly.
    */
-  async putNode(
-    tenantId: string,
-    graph: string,
-    nodeId: string,
-    value: unknown,
-    requestId = `put_node:${randomUUID()}`,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const request: PutNodeRequest = {
+  async getEdge<T = unknown>(tenantId: string, graph: string, edgeId: string): Promise<Edge<T>> {
+    debug("loading graph edge", { tenant_id: tenantId, graph, edge_id: edgeId });
+    const request: wire.GetEdgeRequest = { tenant_id: tenantId, graph, edge_id: edgeId };
+    const response = await this.#unary("failed to load edge", this.#services.graph, this.#services.graph.getEdge, request);
+    return {
+      edgeId,
+      from: response.from,
+      to: response.to,
+      label: response.label,
+      value: decodeJson<T>(response.json, "edge json"),
+    };
+  }
+
+  /** Create or replace one node, by its complete node id. */
+  async putNode(tenantId: string, graph: string, nodeId: string, value: unknown, options: WriteOptions = {}): Promise<void> {
+    debug("upserting graph node", { tenant_id: tenantId, graph, node_id: nodeId });
+    const request = buildPutNodeRequest(tenantId, graph, { nodeId, value, requestId: options.requestId });
+    await this.#unary("failed to upsert node", this.#services.graph, this.#services.graph.putNode, request);
+  }
+
+  /**
+   * Upsert many nodes, at most ten RPCs in flight. Every payload is encoded before
+   * anything is sent. Writes to the same `nodeId` keep their order (the last one wins);
+   * distinct ids run concurrently. **Not atomic**: the first failure cancels the calls
+   * still in flight and is rethrown, and the writes that landed stay.
+   */
+  async putNodes(tenantId: string, graph: string, nodes: Iterable<NodeInput>): Promise<void> {
+    const requests = [...nodes].map((node) => buildPutNodeRequest(tenantId, graph, node));
+    debug("upserting graph nodes batch", { tenant_id: tenantId, graph, node_count: requests.length });
+    const groups = groupPreservingOrder(requests, (request) => request.node_id);
+    await mapConcurrent(groups, CONCURRENT_REQUESTS, async (group, _index, signal) => {
+      for (const request of group) {
+        await this.#unary("failed to upsert node", this.#services.graph, this.#services.graph.putNode, request, signal);
+      }
+    });
+  }
+
+  /**
+   * Create or replace one directed edge. A `(from, label, to)` triplet designates at most
+   * one edge: a second edge id on a taken triplet fails with `ALREADY_EXISTS`.
+   */
+  async addEdge(tenantId: string, graph: string, edge: EdgeInput): Promise<void> {
+    const request = buildAddEdgeRequest(tenantId, graph, edge);
+    debug("upserting graph edge", {
       tenant_id: tenantId,
       graph,
-      node_id: nodeId,
-      json: encodeJson(value),
-      request_id: requestId,
-    };
-    await unary("PutNode", this.#services.graph.putNode.bind(this.#services.graph), request, await this.#metadata(), signal);
+      edge_id: request.edge_id,
+      from: request.from,
+      to: request.to,
+      label: request.label,
+    });
+    await this.#unary("failed to add edge", this.#services.graph, this.#services.graph.addEdge, request);
   }
 
   /**
-   * Put nodes with at most ten in-flight RPCs. The batch is not atomic: as soon as one
-   * node fails, every other already-dispatched call in the batch is actively cancelled
-   * (not merely left to finish) rather than only stopping new ones from being scheduled.
+   * Upsert many edges, at most ten RPCs in flight, with the same ordering and failure
+   * rules as {@link putNodes} (grouped by `edgeId`).
    */
-  async putNodes<T>(tenantId: string, graph: string, nodes: readonly NodeInput<T>[]): Promise<void> {
-    await mapConcurrent(nodes, CONCURRENT_REQUESTS, async (node, _index, signal) =>
-      this.putNode(tenantId, graph, node.nodeId, node.value, node.requestId, signal),
-    );
+  async addEdges(tenantId: string, graph: string, edges: Iterable<EdgeInput>): Promise<void> {
+    const requests = [...edges].map((edge) => buildAddEdgeRequest(tenantId, graph, edge));
+    debug("upserting graph edges batch", { tenant_id: tenantId, graph, edge_count: requests.length });
+    const groups = groupPreservingOrder(requests, (request) => request.edge_id);
+    await mapConcurrent(groups, CONCURRENT_REQUESTS, async (group, _index, signal) => {
+      for (const request of group) {
+        await this.#unary("failed to add edge", this.#services.graph, this.#services.graph.addEdge, request, signal);
+      }
+    });
   }
 
   /**
-   * Fetch and JSON-decode one graph node into the caller-selected type.
-   *
-   * `signal`, when supplied, cancels the in-flight RPC if it aborts — used internally by
-   * the neighbor-node helpers to cancel a batch's other already-dispatched calls as soon
-   * as one fails; most callers invoking this directly have no need to pass it.
+   * Delete one edge. **Idempotent**: deleting an edge that does not exist succeeds; use
+   * {@link getEdge} when you need to know whether it was there.
    */
-  async getNode<T>(tenantId: string, graph: string, nodeId: string, signal?: AbortSignal): Promise<T> {
-    const request: GetNodeRequest = { tenant_id: tenantId, graph, node_id: nodeId };
-    const response = await unary("GetNode", this.#services.graph.getNode.bind(this.#services.graph), request, await this.#metadata(), signal);
-    return decodeJson<T>(response.json);
-  }
-
-  /**
-   * Create or replace one directed edge and its JSON payload.
-   *
-   * `signal`, when supplied, cancels the in-flight RPC if it aborts — used internally by
-   * {@link addEdges} to cancel a batch's other already-dispatched calls as soon as one
-   * fails; most callers invoking this directly have no need to pass it.
-   */
-  async addEdge(
-    tenantId: string,
-    graph: string,
-    edge: EdgeInput,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const request: AddEdgeRequest = {
-      tenant_id: tenantId,
-      graph,
-      edge_id: edge.edgeId,
-      from: edge.from,
-      to: edge.to,
-      label: edge.label,
-      json: encodeJson(edge.value),
-      request_id: edge.requestId ?? randomUUID(),
-    };
-    await unary("AddEdge", this.#services.graph.addEdge.bind(this.#services.graph), request, await this.#metadata(), signal);
-  }
-
-  /**
-   * Add edges with at most ten in-flight RPCs. The batch is not atomic: as soon as one
-   * edge fails, every other already-dispatched call in the batch is actively cancelled
-   * (not merely left to finish) rather than only stopping new ones from being scheduled.
-   */
-  async addEdges<T>(tenantId: string, graph: string, edges: readonly EdgeInput<T>[]): Promise<void> {
-    await mapConcurrent(edges, CONCURRENT_REQUESTS, async (edge, _index, signal) =>
-      this.addEdge(tenantId, graph, edge, signal),
-    );
-  }
-
-  /** Delete one edge by its raw edge ID. */
-  async deleteEdge(
-    tenantId: string,
-    graph: string,
-    edgeId: string,
-    requestId = `delete_edge:${randomUUID()}`,
-  ): Promise<void> {
-    const request: DeleteEdgeRequest = {
+  async deleteEdge(tenantId: string, graph: string, edgeId: string, options: WriteOptions = {}): Promise<void> {
+    debug("deleting graph edge", { tenant_id: tenantId, graph, edge_id: edgeId });
+    const request: wire.DeleteEdgeRequest = {
       tenant_id: tenantId,
       graph,
       edge_id: edgeId,
-      request_id: requestId,
+      request_id: options.requestId ?? `delete_edge:${randomUUID()}`,
     };
-    await unary("DeleteEdge", this.#services.graph.deleteEdge.bind(this.#services.graph), request, await this.#metadata());
+    await this.#unary("failed to delete edge", this.#services.graph, this.#services.graph.deleteEdge, request);
   }
 
-  /** Return one page of nodes reached by outgoing edges from `from`. */
+  /** One page of the edges leaving `from` with `label`, as `(nodeId, edgeId)` pairs. */
   async neighborsOut(
     tenantId: string,
     graph: string,
     from: string,
     label: string,
-    page: PageOptions = {},
+    limit?: number,
+    cursor?: string,
   ): Promise<Page<Neighbor>> {
-    const request: NeighborsOutRequest = {
-      tenant_id: tenantId,
-      graph,
-      from,
-      label,
-      page: pageRequest(page),
-    };
-    const response = await unary("NeighborsOut", this.#services.graph.neighborsOut.bind(this.#services.graph), request, await this.#metadata());
+    debug("listing outgoing neighbors", { tenant_id: tenantId, graph, from, label, limit: limit ?? DEFAULT_PAGE_SIZE, cursor: cursor ?? "" });
+    const request: wire.NeighborsOutRequest = { tenant_id: tenantId, graph, from, label, page: pageRequest(limit, cursor) };
+    const response = await this.#unary("failed to get outgoing neighbors", this.#services.graph, this.#services.graph.neighborsOut, request);
     return neighborPage(response);
   }
 
-  /** Return one page of nodes connected by incoming edges to `to`. */
+  /** One page of the edges arriving at `to` with `label`, as `(nodeId, edgeId)` pairs. */
   async neighborsIn(
     tenantId: string,
     graph: string,
     to: string,
     label: string,
-    page: PageOptions = {},
+    limit?: number,
+    cursor?: string,
   ): Promise<Page<Neighbor>> {
-    const request: NeighborsInRequest = {
-      tenant_id: tenantId,
-      graph,
-      to,
-      label,
-      page: pageRequest(page),
-    };
-    const response = await unary("NeighborsIn", this.#services.graph.neighborsIn.bind(this.#services.graph), request, await this.#metadata());
+    debug("listing incoming neighbors", { tenant_id: tenantId, graph, to, label, limit: limit ?? DEFAULT_PAGE_SIZE, cursor: cursor ?? "" });
+    const request: wire.NeighborsInRequest = { tenant_id: tenantId, graph, to, label, page: pageRequest(limit, cursor) };
+    const response = await this.#unary("failed to get incoming neighbors", this.#services.graph, this.#services.graph.neighborsIn, request);
     return neighborPage(response);
   }
 
-  /** Follow all outgoing-neighbor pages and hydrate every node payload. */
-  async getOutgoingNeighborNodes<T>(
-    tenantId: string,
-    graph: string,
-    nodeId: string,
-    label: string,
-  ): Promise<NeighborNode<T>[]> {
-    return this.#getNeighborNodes<T>("out", tenantId, graph, nodeId, label);
+  /** List the graphs holding at least one node. */
+  async listGraphs(tenantId: string, limit?: number, cursor?: string): Promise<Page<string>> {
+    debug("listing graphs", { tenant_id: tenantId, limit: limit ?? DEFAULT_PAGE_SIZE, cursor: cursor ?? "" });
+    const request: wire.ListGraphsRequest = { tenant_id: tenantId, page: pageRequest(limit, cursor) };
+    const response = await this.#unary("failed to list graphs", this.#services.graph, this.#services.graph.listGraphs, request);
+    return { items: response.graphs, nextCursor: nonEmpty(response.page?.next_cursor) };
   }
 
-  /** Follow all incoming-neighbor pages and hydrate every node payload. */
-  async getIncomingNeighborNodes<T>(
-    tenantId: string,
-    graph: string,
-    nodeId: string,
-    label: string,
-  ): Promise<NeighborNode<T>[]> {
-    return this.#getNeighborNodes<T>("in", tenantId, graph, nodeId, label);
+  /** One page of the node ids stored in `graph`. */
+  async listNodes(tenantId: string, graph: string, limit?: number, cursor?: string): Promise<Page<string>> {
+    debug("listing graph nodes", { tenant_id: tenantId, graph, limit: limit ?? DEFAULT_PAGE_SIZE, cursor: cursor ?? "" });
+    const request: wire.ListNodesRequest = { tenant_id: tenantId, graph, page: pageRequest(limit, cursor) };
+    const response = await this.#unary("failed to list nodes", this.#services.graph, this.#services.graph.listNodes, request);
+    return { items: response.node_ids, nextCursor: nonEmpty(response.page?.next_cursor) };
   }
 
   /**
-   * Upload an in-memory file. Internally re-chunked to the server's fixed 1 MiB chunk
-   * size (not configurable, see {@link FileUploadOptions}). If `options.checksum` is
-   * omitted, a SHA-256 digest of `bytes` is computed automatically; if supplied, it is
-   * validated to be exactly 32 bytes before any network call is made.
+   * One {@link neighborsOut} page, with the node payload of each neighbor on that page
+   * fetched concurrently (at most ten in flight, order preserved). The work is bounded by
+   * `limit`, not by the node's degree; the cursor is the one `neighborsOut` issued.
+   */
+  async neighborNodesOut<T = unknown>(
+    tenantId: string,
+    graph: string,
+    nodeId: string,
+    label: string,
+    limit?: number,
+    cursor?: string,
+  ): Promise<Page<NeighborNode<T>>> {
+    const page = await this.neighborsOut(tenantId, graph, nodeId, label, limit, cursor);
+    return { items: await this.#fetchNeighborNodes<T>(tenantId, graph, page.items), nextCursor: page.nextCursor };
+  }
+
+  /** The incoming counterpart of {@link neighborNodesOut}. */
+  async neighborNodesIn<T = unknown>(
+    tenantId: string,
+    graph: string,
+    nodeId: string,
+    label: string,
+    limit?: number,
+    cursor?: string,
+  ): Promise<Page<NeighborNode<T>>> {
+    const page = await this.neighborsIn(tenantId, graph, nodeId, label, limit, cursor);
+    return { items: await this.#fetchNeighborNodes<T>(tenantId, graph, page.items), nextCursor: page.nextCursor };
+  }
+
+  /**
+   * Walk **every** outgoing-neighbor page, then fetch every neighbor's payload. Unbounded:
+   * the cost is the node's whole degree. Prefer {@link neighborNodesOut} for a node whose
+   * degree you do not control.
+   */
+  async getOutgoingNeighborNodes<T = unknown>(tenantId: string, graph: string, nodeId: string, label: string): Promise<NeighborNode<T>[]> {
+    return this.#getNeighborNodes<T>("out", tenantId, graph, nodeId, label);
+  }
+
+  /** The incoming counterpart of {@link getOutgoingNeighborNodes}. Unbounded likewise. */
+  async getIncomingNeighborNodes<T = unknown>(tenantId: string, graph: string, nodeId: string, label: string): Promise<NeighborNode<T>[]> {
+    return this.#getNeighborNodes<T>("in", tenantId, graph, nodeId, label);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Files
+  // ---------------------------------------------------------------------------------------
+
+  /**
+   * Upload an in-memory file, chunked at 1 MiB. The SHA-256 digest is computed unless
+   * `options.checksum` supplies it (exactly 32 bytes). A file over `maxFileBytes` fails
+   * with `kind: "validation"` before anything is sent.
+   *
+   * On `UNAUTHENTICATED` the token is refreshed and the upload replayed once, under the
+   * **same** `requestId`, so a replay landing on an upload the server already committed
+   * is absorbed rather than written twice. Replacing an existing `fileId` is atomic: a
+   * concurrent download serves the old version or the new one, never a mix.
    */
   async uploadFile(
     tenantId: string,
@@ -545,88 +791,315 @@ export class RociaDbClient {
     bytes: Uint8Array,
     options: FileUploadOptions = {},
   ): Promise<void> {
-    validateFileSize(BigInt(bytes.byteLength));
-    const checksum = computeOrValidateChecksum(bytes, options.checksum);
-    await this.uploadFileStream(
-      {
-        tenantId,
-        bucket,
-        fileId,
-        sizeBytes: BigInt(bytes.byteLength),
-        contentType: options.contentType,
-        checksum,
-        requestId: options.requestId,
-      },
-      [bytes],
+    validateFileSize(BigInt(bytes.byteLength), this.#maxFileBytes);
+    debug("uploading file", { tenant_id: tenantId, bucket, file_id: fileId, size_bytes: bytes.byteLength });
+    const checksum = await resolveChecksum(bytes, options.checksum);
+    const metadata = uploadMetadata(
+      tenantId,
+      bucket,
+      fileId,
+      checksum,
+      options.requestId ?? `upload_file:${randomUUID()}`,
+      options.contentType,
+      options.timestamps,
     );
+    try {
+      await this.#uploadRaw(chunkUploadRequests(metadata, bytes));
+    } catch (error) {
+      if (!(await this.#refreshForReplay(UPLOAD_OPERATION, error))) throw error;
+      await this.#uploadRaw(chunkUploadRequests(metadata, bytes));
+    }
   }
 
   /**
-   * Upload an iterable of chunks without buffering the complete file. `file.sizeBytes`
-   * must contain the total size before streaming starts, and `file.checksum` must
-   * already be a 32-byte SHA-256 digest (see {@link FileStreamUpload} for why it cannot
-   * be computed from the stream itself).
+   * Upload a file from a source of arbitrarily-sized pieces without buffering it whole —
+   * the **assisted** streaming tier: pieces are re-chunked to the 1 MiB wire contract and
+   * the total is checked against `options.sizeBytes`; the caller supplies the 32-byte
+   * SHA-256 `options.checksum`, since it travels before any piece is read.
    *
-   * Source chunks may be of any size — the README's `createReadStream()` example emits
-   * 64 KiB pieces, for instance — because this method re-buffers them internally and
-   * only ever writes exactly {@link UPLOAD_CHUNK_BYTES} (1 MiB) per outgoing message
-   * (the last message carries the remainder). The server stores one chunk per non-empty
-   * message, so this re-buffering sends the fewest possible messages, and the fixed
-   * 1 MiB size is the only one safe against a server older than `1.0.0-rc.16`, which
-   * guessed the chunk count instead of reading it back from the recorded `size_bytes`.
+   * A source with more bytes than declared, or fewer, fails with `kind: "validation"`; a
+   * source that throws fails with `kind: "io"` (context `"the upload chunk stream"`), and
+   * either way the call is cancelled, so nothing is published. A source that throws after
+   * every declared byte was read is forgiven (with a warning) and the upload completes.
+   *
+   * Refreshes the token first when it is nearly expired, but is **not** replayed on
+   * `UNAUTHENTICATED` — the source is yours and cannot be re-read for you. Recover with
+   * {@link refreshAuthToken} and a fresh source.
    */
-  async uploadFileStream(
-    file: FileStreamUpload,
+  async uploadFileChunked(
+    tenantId: string,
+    bucket: string,
+    fileId: string,
     chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+    options: FileStreamUploadOptions,
   ): Promise<void> {
-    validateFileSize(file.sizeBytes);
-    const checksum = requireStreamChecksum(file.checksum);
-    const requestId = file.requestId ?? `upload_file:${randomUUID()}`;
-    await this.#writeUploadStream(
-      await this.#metadata(),
-      buildUploadStreamRequests(file, checksum, requestId, chunks),
+    validateFileSize(options.sizeBytes, this.#maxFileBytes);
+    const checksum = requireChecksum(options.checksum);
+    debug("uploading file from a chunk stream", {
+      tenant_id: tenantId,
+      bucket,
+      file_id: fileId,
+      size_bytes: options.sizeBytes.toString(),
+    });
+    const metadata = uploadMetadata(
+      tenantId,
+      bucket,
+      fileId,
+      checksum,
+      options.requestId ?? `upload_file:${randomUUID()}`,
+      options.contentType,
+      options.timestamps,
     );
+    await this.#uploadRaw(rechunkUploadRequests(metadata, options.sizeBytes, chunks));
   }
 
   /**
-   * Raw streaming upload escape hatch: passes every message through to the gRPC call
-   * exactly as given, with **no re-chunking, no checksum validation, and no distinction
-   * between the first message and the rest**. The caller is fully responsible for the
-   * server's wire contract:
-   * - the first message must carry `tenantId`, `bucket`, `fileId`, `sizeBytes` (the exact
-   *   total byte count) and `checksum` set to the SHA-256 digest of the whole file, as
-   *   exactly 32 raw bytes;
-   * - every message's `chunk` must be at most 1 MiB (1_048_576 bytes); a larger single
-   *   message is rejected with `INVALID_ARGUMENT`;
-   * - `sizeBytes` must equal the exact sum of every chunk sent, or the upload fails with
-   *   `INVALID_ARGUMENT` once the stream ends;
-   * - `tenantId`, `bucket`, `fileId`, `sizeBytes`, `contentType`, and `checksum` on
-   *   messages after the first are ignored by the server and may be left empty.
+   * Upload a caller-built message stream — the **raw** escape hatch, with no
+   * re-chunking, no validation and no generated `requestId`: every {@link UploadRequest}
+   * goes on the wire as given. The caller owns the whole contract (metadata and a 32-byte
+   * checksum on the first message, at most 1 MiB per `chunk`, `sizeBytes` equal to the
+   * sum). Like {@link uploadFileChunked}, it refreshes first but is never replayed.
+   */
+  async uploadFileStream(requests: AsyncIterable<UploadRequest> | Iterable<UploadRequest>): Promise<void> {
+    debug("uploading a caller-built file stream");
+    await this.#uploadRaw(toWireUploadRequests(requests));
+  }
+
+  /**
+   * Open a download and return its chunks as an async iterator. The call opening the
+   * stream is refreshed and replayed once on `UNAUTHENTICATED`, before any chunk is
+   * handed over; a failure later in the transfer is a `kind: "status"` error from the
+   * iterator. Stop early with `break` (or `return()`) to cancel the call; an iterator you
+   * abandon without either keeps the call open.
    *
-   * Any deviation either fails the upload outright or, worse, silently corrupts a later
-   * download. Only use this if you understand and reproduce that contract yourself; for
-   * the common cases, use {@link uploadFile} (in-memory buffer) or {@link
-   * uploadFileStream} (assisted re-chunking of arbitrarily-sized source chunks) instead.
+   * Nothing checks the bytes against the stored checksum — see
+   * {@link downloadFileVerified}.
    */
-  async uploadFileRaw(
-    requests: AsyncIterable<RawUploadMessage> | Iterable<RawUploadMessage>,
-  ): Promise<void> {
-    await this.#writeUploadStream(await this.#metadata(), buildRawUploadRequests(requests));
+  async downloadFileStream(tenantId: string, bucket: string, fileId: string): Promise<AsyncIterableIterator<Uint8Array>> {
+    debug("downloading file", { tenant_id: tenantId, bucket, file_id: fileId });
+    await this.#refreshTokenBeforeStream(DOWNLOAD_OPERATION);
+    const request: wire.DownloadRequest = { tenant_id: tenantId, bucket, file_id: fileId };
+    const open = async (): Promise<DownloadIterator> => {
+      const call = this.#services.files.download(request, this.#metadata());
+      const iterator = call[Symbol.asyncIterator]() as AsyncIterator<wire.DownloadResponse>;
+      let first: IteratorResult<wire.DownloadResponse>;
+      try {
+        first = await iterator.next();
+      } catch (cause) {
+        call.cancel();
+        throw rpcError(DOWNLOAD_OPERATION, cause);
+      }
+      return new DownloadIterator(call, iterator, first);
+    };
+    try {
+      return await open();
+    } catch (error) {
+      if (!(await this.#refreshForReplay(DOWNLOAD_OPERATION, error))) throw error;
+      return open();
+    }
   }
 
   /**
-   * Drive the file-upload client stream: writes every request from `requests` to the
-   * call, respecting backpressure, and settles once the call completes or fails. Shared
-   * by {@link uploadFileStream} and {@link uploadFileRaw}, which differ only in how they
-   * build the `UploadRequest` sequence.
+   * Download a whole file into memory. **Nothing bounds what it allocates** — use
+   * {@link downloadFileVerified} (bounded by the stored size), {@link downloadFileStream}
+   * or {@link downloadFileVerifiedTo} for a file whose size you do not control.
    */
-  async #writeUploadStream(
-    metadata: grpc.Metadata,
-    requests: AsyncIterable<UploadRequest> | Iterable<UploadRequest>,
-  ): Promise<void> {
-    // `ended` settles exactly once, from whichever of the completion callback or the
-    // call's 'error' event fires first (grpc-js can raise both for the same failure).
-    // Guarding with `settled` means neither resolve nor reject can ever fire twice.
+  async downloadFile(tenantId: string, bucket: string, fileId: string): Promise<Uint8Array> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of await this.downloadFileStream(tenantId, bucket, fileId)) {
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
+
+  /**
+   * Download a whole file into memory and verify it: {@link statFile} first, then the
+   * byte count against `sizeBytes` (`kind: "sizeMismatch"`, raised the moment it
+   * overshoots) and the SHA-256 against `checksum` (`kind: "checksumMismatch"`).
+   *
+   * **What it proves**: the bytes received are the bytes the uploader *declared*. The
+   * server never checked the uploader's checksum against the payload, so this catches
+   * storage corruption, truncation and partial overwrites, not an uploader whose declared
+   * digest never matched its own bytes.
+   */
+  async downloadFileVerified(tenantId: string, bucket: string, fileId: string): Promise<Uint8Array> {
+    const metadata = await this.statFile(tenantId, bucket, fileId);
+    debug("downloading file with verification", {
+      tenant_id: tenantId,
+      bucket,
+      file_id: fileId,
+      size_bytes: metadata.sizeBytes.toString(),
+    });
+    const chunks: Buffer[] = [];
+    const sink: ChunkSink = {
+      async write(chunk) {
+        chunks.push(Buffer.from(chunk));
+      },
+      async flush() {},
+      release() {},
+    };
+    await this.#downloadVerifiedInto(tenantId, bucket, fileId, metadata, sink);
+    return Buffer.concat(chunks);
+  }
+
+  /**
+   * The verification of {@link downloadFileVerified} with **no buffer at all**: each chunk
+   * is hashed and written to `writer` as it arrives, waiting for the writer to accept it.
+   * Resolves to the number of bytes written. The writer is neither ended nor closed.
+   *
+   * **A failed verification has already written bytes** — a digest is only known at the
+   * last byte — so write to a temporary name and rename on success. A writer that refuses
+   * a chunk fails with `kind: "io"` and context `"writing the downloaded file"`.
+   */
+  async downloadFileVerifiedTo(tenantId: string, bucket: string, fileId: string, writer: DownloadWriter): Promise<bigint> {
+    const metadata = await this.statFile(tenantId, bucket, fileId);
+    debug("downloading file with verification into a caller-supplied writer", {
+      tenant_id: tenantId,
+      bucket,
+      file_id: fileId,
+      size_bytes: metadata.sizeBytes.toString(),
+    });
+    return this.#downloadVerifiedInto(tenantId, bucket, fileId, metadata, chunkSinkFor(writer));
+  }
+
+  /**
+   * Fetch a file's size, content type, declared checksum and dates. The dates are
+   * {@link FileTimestamp}s: the raw string, parsed only when asked, so a server writing
+   * another format never fails this call.
+   */
+  async statFile(tenantId: string, bucket: string, fileId: string): Promise<FileMetadata> {
+    debug("reading file metadata", { tenant_id: tenantId, bucket, file_id: fileId });
+    const request: wire.StatRequest = { tenant_id: tenantId, bucket, file_id: fileId };
+    const response = await this.#unary("failed to stat file", this.#services.files, this.#services.files.stat, request);
+    return {
+      sizeBytes: parseUint64(response.size_bytes, "file size"),
+      contentType: response.content_type,
+      checksum: Uint8Array.from(response.checksum),
+      createdAt: new FileTimestamp(response.created_at),
+      updatedAt: new FileTimestamp(response.updated_at),
+    };
+  }
+
+  /** List the buckets holding at least one file. */
+  async listBuckets(tenantId: string, limit?: number, cursor?: string): Promise<Page<string>> {
+    debug("listing buckets", { tenant_id: tenantId, limit: limit ?? DEFAULT_PAGE_SIZE, cursor: cursor ?? "" });
+    const request: wire.ListBucketsRequest = { tenant_id: tenantId, page: pageRequest(limit, cursor) };
+    const response = await this.#unary("failed to list buckets", this.#services.files, this.#services.files.listBuckets, request);
+    return { items: response.buckets, nextCursor: nonEmpty(response.page?.next_cursor) };
+  }
+
+  /** One page of the file ids stored in `bucket`. */
+  async listFiles(tenantId: string, bucket: string, limit?: number, cursor?: string): Promise<Page<string>> {
+    debug("listing files", { tenant_id: tenantId, bucket, limit: limit ?? DEFAULT_PAGE_SIZE, cursor: cursor ?? "" });
+    const request: wire.ListFilesRequest = { tenant_id: tenantId, bucket, page: pageRequest(limit, cursor) };
+    const response = await this.#unary("failed to list files", this.#services.files, this.#services.files.listFiles, request);
+    return { items: response.file_ids, nextCursor: nonEmpty(response.page?.next_cursor) };
+  }
+
+  /**
+   * Delete one file. **Idempotent**: deleting a file that does not exist succeeds. Only
+   * the published version is removed; an upload in progress is never erased.
+   */
+  async deleteFile(tenantId: string, bucket: string, fileId: string, options: WriteOptions = {}): Promise<void> {
+    debug("deleting file", { tenant_id: tenantId, bucket, file_id: fileId });
+    const request: wire.DeleteRequest = {
+      tenant_id: tenantId,
+      bucket,
+      file_id: fileId,
+      request_id: options.requestId ?? `delete_file:${randomUUID()}`,
+    };
+    await this.#unary("failed to delete file", this.#services.files, this.#services.files.delete, request);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Tenants
+  // ---------------------------------------------------------------------------------------
+
+  /**
+   * List the tenant ids known to the deployment. Not scoped to a tenant, and not
+   * access-controlled: any authenticated data-plane token can call it.
+   */
+  async listTenants(limit?: number, cursor?: string): Promise<Page<string>> {
+    debug("listing tenants", { limit: limit ?? DEFAULT_PAGE_SIZE, cursor: cursor ?? "" });
+    const request: wire.ListTenantsRequest = { page: pageRequest(limit, cursor) };
+    const response = await this.#unary("failed to list tenants", this.#services.tenants, this.#services.tenants.listTenants, request);
+    return { items: response.tenant_ids, nextCursor: nonEmpty(response.page?.next_cursor) };
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Internals
+  // ---------------------------------------------------------------------------------------
+
+  #metadata(): grpc.Metadata {
+    return this.#tokenManager?.metadata() ?? new grpc.Metadata();
+  }
+
+  /**
+   * Issue one unary RPC: apply the per-attempt deadline, and on `UNAUTHENTICATED` refresh
+   * the token and retry exactly once. Every unary call goes through here.
+   */
+  async #unary<Request, Response>(
+    operation: string,
+    client: grpc.Client,
+    method: wire.UnaryMethod<Request, Response>,
+    request: Request,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const attempt = (): Promise<Response> => {
+      const options: grpc.CallOptions =
+        this.#requestTimeoutMs === undefined ? {} : { deadline: Date.now() + this.#requestTimeoutMs };
+      return unaryCall(operation, method.bind(client), request, this.#metadata(), options, signal);
+    };
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!(await this.#refreshForReplay(operation, error))) throw error;
+      return attempt();
+    }
+  }
+
+  /**
+   * Whether `error` is an `UNAUTHENTICATED` to replay once, refreshing the token if so.
+   * `false` when auth is disabled, and when the refresh itself fails (with a warning: the
+   * original error the caller then sees says nothing about why).
+   */
+  async #refreshForReplay(operation: string, error: unknown): Promise<boolean> {
+    if (!(error instanceof RociaDbError) || !error.isUnauthenticated() || !this.#tokenManager) return false;
+    debug("upstream rejected the call as unauthenticated; refreshing the token and retrying once", { operation });
+    try {
+      await this.#tokenManager.refreshNow();
+      return true;
+    } catch (refreshError) {
+      warn("refreshing the auth token after an UNAUTHENTICATED response failed; returning the original error", {
+        operation,
+        error: refreshError,
+      });
+      return false;
+    }
+  }
+
+  /** Refresh before a streaming call when little of the token's lifetime is left; never fails. */
+  async #refreshTokenBeforeStream(operation: string): Promise<void> {
+    if (!this.#tokenManager) return;
+    try {
+      await this.#tokenManager.ensureFresh(STREAMING_TOKEN_REFRESH_MARGIN_MS);
+    } catch (error) {
+      warn("refreshing the auth token before a streaming RPC failed; continuing with the cached token", {
+        operation,
+        error,
+      });
+    }
+  }
+
+  /**
+   * Drive one `Upload` call over `requests`, respecting backpressure. An error thrown by
+   * `requests` itself (a validation or I/O failure of the SDK's re-chunker, or a caller's
+   * raw stream that threw) cancels the call and takes precedence over the status the
+   * server then reports.
+   */
+  async #uploadRaw(requests: AsyncIterable<wire.UploadRequest> | Iterable<wire.UploadRequest>): Promise<void> {
+    await this.#refreshTokenBeforeStream(UPLOAD_OPERATION);
+    let clientError: unknown;
     let settled = false;
     let resolveEnded!: () => void;
     let rejectEnded!: (error: unknown) => void;
@@ -640,410 +1113,306 @@ export class RociaDbClient {
       rejectEnded = (error) => {
         if (!settled) {
           settled = true;
-          reject(error instanceof RociaDbError ? error : rpcError("Upload", error));
+          reject(error);
         }
       };
     });
-
-    const call = this.#services.files.upload(metadata, (error) =>
-      error ? rejectEnded(error) : resolveEnded(),
+    const endedQuietly = ended.then(
+      () => undefined,
+      () => undefined,
     );
-    // A writable stream with no 'error' listener makes Node throw an uncaught exception
-    // and can crash the process; the completion callback above already reports failures
-    // to the caller, so this listener exists purely to keep the stream from doing that.
-    call.on("error", (error) => rejectEnded(error));
+    const call = this.#services.files.upload(this.#metadata(), {}, (error) =>
+      error ? rejectEnded(rpcError(UPLOAD_OPERATION, error)) : resolveEnded(),
+    );
+    // A stream with no 'error' listener crashes the process; the callback above reports it.
+    call.on("error", (error) => rejectEnded(rpcError(UPLOAD_OPERATION, error)));
 
     void (async () => {
       try {
         for await (const request of requests) {
           if (settled) return;
           if (!call.write(request)) {
-            // Race backpressure against call completion: if the server ends the call
-            // early (e.g. an error), 'drain' may never fire and this must not hang.
-            await Promise.race([once(call, "drain"), ended]);
+            const drained = new AbortController();
+            await Promise.race([once(call, "drain", { signal: drained.signal }).catch(() => undefined), endedQuietly]);
+            drained.abort();
           }
+          if (settled) return;
         }
         call.end();
       } catch (cause) {
+        clientError = cause instanceof RociaDbError ? cause : ioError("the upload request stream", cause);
         call.cancel();
-        rejectEnded(cause);
+        // Settle even if grpc-js never reports the cancellation.
+        rejectEnded(clientError);
       }
     })();
 
-    await ended;
-  }
-
-  /**
-   * Download file chunks lazily as an async iterable. If the caller stops iterating
-   * before the stream ends (a `break`/`return` out of the consuming `for await`, or a
-   * thrown error), the underlying gRPC call is cancelled rather than left running.
-   */
-  async *downloadFileStream(
-    tenantId: string,
-    bucket: string,
-    fileId: string,
-  ): AsyncGenerator<Uint8Array> {
-    const request: DownloadRequest = { tenant_id: tenantId, bucket, file_id: fileId };
-    const call = this.#services.files.download(request, await this.#metadata());
     try {
-      for await (const response of call) yield response.chunk;
-    } catch (cause) {
-      throw rpcError("Download", cause);
-    } finally {
-      call.cancel();
+      await ended;
+    } catch (error) {
+      throw clientError ?? error;
     }
+    if (clientError !== undefined) throw clientError;
   }
 
-  /** Download a complete file into memory. Prefer streaming for large objects. */
-  async downloadFile(tenantId: string, bucket: string, fileId: string): Promise<Uint8Array> {
-    const chunks: Buffer[] = [];
-    for await (const chunk of this.downloadFileStream(tenantId, bucket, fileId)) {
-      chunks.push(Buffer.from(chunk));
-    }
-    return Buffer.concat(chunks);
-  }
-
-  /** Fetch size, content type, checksum, and timestamps for one file. */
-  async statFile(tenantId: string, bucket: string, fileId: string): Promise<FileMetadata> {
-    const request: StatRequest = { tenant_id: tenantId, bucket, file_id: fileId };
-    const response = await unary("Stat", this.#services.files.stat.bind(this.#services.files), request, await this.#metadata());
-    return {
-      sizeBytes: parseUint64(response.size_bytes, "file size"),
-      contentType: response.content_type,
-      checksum: response.checksum,
-      createdAt: response.created_at,
-      updatedAt: response.updated_at,
-    };
-  }
-
-  /** Delete one stored file. Reuse `requestId` when retrying the deletion. */
-  async deleteFile(
+  async #downloadVerifiedInto(
     tenantId: string,
     bucket: string,
     fileId: string,
-    requestId = `delete_file:${randomUUID()}`,
-  ): Promise<void> {
-    const request: DeleteRequest = {
-      tenant_id: tenantId,
-      bucket,
-      file_id: fileId,
-      request_id: requestId,
-    };
-    await unary("Delete", this.#services.files.delete.bind(this.#services.files), request, await this.#metadata());
+    metadata: FileMetadata,
+    sink: ChunkSink,
+  ): Promise<bigint> {
+    const verified = new VerifiedDownload(metadata.sizeBytes);
+    const chunks = await this.downloadFileStream(tenantId, bucket, fileId);
+    try {
+      for await (const chunk of chunks) {
+        verified.record(chunk);
+        await sink.write(chunk);
+      }
+      const written = verified.finish(metadata.checksum);
+      await sink.flush();
+      return written;
+    } finally {
+      await chunks.return?.();
+      sink.release();
+    }
   }
 
-  /** List the bucket names holding at least one file. */
-  async listBuckets(tenantId: string, page: PageOptions = {}): Promise<Page<string>> {
-    const request: ListBucketsRequest = { tenant_id: tenantId, page: pageRequest(page) };
-    const response = await unary("ListBuckets", this.#services.files.listBuckets.bind(this.#services.files), request, await this.#metadata());
-    return { items: response.buckets, nextCursor: optionalCursor(response.page?.next_cursor) };
+  async #getNode<T>(tenantId: string, graph: string, nodeId: string, operation: string, context: string, signal?: AbortSignal): Promise<T> {
+    debug("loading graph node", { tenant_id: tenantId, graph, node_id: nodeId });
+    const request: wire.GetNodeRequest = { tenant_id: tenantId, graph, node_id: nodeId };
+    const response = await this.#unary(operation, this.#services.graph, this.#services.graph.getNode, request, signal);
+    return decodeJson<T>(response.json, context);
   }
 
-  /** Return one cursor-based page of file IDs stored in one bucket. */
-  async listFiles(tenantId: string, bucket: string, page: PageOptions = {}): Promise<Page<string>> {
-    const request: ListFilesRequest = { tenant_id: tenantId, bucket, page: pageRequest(page) };
-    const response = await unary("ListFiles", this.#services.files.listFiles.bind(this.#services.files), request, await this.#metadata());
-    return { items: response.file_ids, nextCursor: optionalCursor(response.page?.next_cursor) };
-  }
-
-  /**
-   * List the tenant IDs known to the deployment.
-   * This RPC is not scoped to a tenant and may be restricted server-side.
-   */
-  async listTenants(page: PageOptions = {}): Promise<Page<string>> {
-    const request: ListTenantsRequest = { page: pageRequest(page) };
-    const response = await unary("ListTenants", this.#services.tenants.listTenants.bind(this.#services.tenants), request, await this.#metadata());
-    return { items: response.tenant_ids, nextCursor: optionalCursor(response.page?.next_cursor) };
-  }
-
-  async #metadata(): Promise<grpc.Metadata> {
-    return this.#tokenManager?.metadata() ?? new grpc.Metadata();
+  async #fetchNeighborNodes<T>(tenantId: string, graph: string, neighbors: readonly Neighbor[]): Promise<NeighborNode<T>[]> {
+    debug("loading neighbor nodes", { tenant_id: tenantId, graph, neighbor_count: neighbors.length });
+    return mapConcurrent(neighbors, CONCURRENT_REQUESTS, async (neighbor, _index, signal) => ({
+      edgeId: neighbor.edgeId,
+      nodeId: neighbor.nodeId,
+      value: await this.#getNode<T>(tenantId, graph, neighbor.nodeId, "failed to get neighbor node", "neighbor node json", signal),
+    }));
   }
 
   async #getNeighborNodes<T>(
-    direction: NeighborDirection,
+    direction: "out" | "in",
     tenantId: string,
     graph: string,
     nodeId: string,
     label: string,
   ): Promise<NeighborNode<T>[]> {
     const neighbors: Neighbor[] = [];
+    const seenCursors = new Set<string>();
     let cursor: string | undefined;
-    do {
-      const page = direction === "out"
-        ? await this.neighborsOut(tenantId, graph, nodeId, label, { limit: 50, cursor })
-        : await this.neighborsIn(tenantId, graph, nodeId, label, { limit: 50, cursor });
+    for (;;) {
+      if (cursor !== undefined) seenCursors.add(cursor);
+      const page =
+        direction === "out"
+          ? await this.neighborsOut(tenantId, graph, nodeId, label, NEIGHBOR_PAGE_SIZE, cursor)
+          : await this.neighborsIn(tenantId, graph, nodeId, label, NEIGHBOR_PAGE_SIZE, cursor);
       neighbors.push(...page.items);
-      if (page.nextCursor === cursor) break;
-      cursor = page.nextCursor;
-    } while (cursor);
-    return mapConcurrent(neighbors, CONCURRENT_REQUESTS, async (neighbor, _index, signal) => ({
-      ...neighbor,
-      value: await this.getNode<T>(tenantId, graph, neighbor.nodeId, signal),
-    }));
+      cursor = nextPaginationCursor(seenCursors, page.nextCursor);
+      if (cursor === undefined) break;
+    }
+    debug("walked every neighbor page", { tenant_id: tenantId, graph, node_id: nodeId, label, neighbor_count: neighbors.length });
+    return this.#fetchNeighborNodes<T>(tenantId, graph, neighbors);
   }
 }
 
-export function pageRequest(page: PageOptions): { limit: number; cursor: string } {
-  const limit = page.limit ?? DEFAULT_PAGE_SIZE;
-  if (!Number.isInteger(limit) || limit <= 0) {
-    throw new RociaDbError("Page limit must be a positive integer", { kind: "validation" });
+/**
+ * The async iterator {@link RociaDbClient.downloadFileStream} returns: the first message
+ * (already received, so the open could be replayed), then the rest of the stream.
+ * `return()` cancels the call whether or not iteration had started.
+ */
+class DownloadIterator implements AsyncIterableIterator<Uint8Array> {
+  readonly #call: grpc.ClientReadableStream<wire.DownloadResponse>;
+  readonly #iterator: AsyncIterator<wire.DownloadResponse>;
+  #first?: IteratorResult<wire.DownloadResponse>;
+  #done = false;
+
+  constructor(
+    call: grpc.ClientReadableStream<wire.DownloadResponse>,
+    iterator: AsyncIterator<wire.DownloadResponse>,
+    first: IteratorResult<wire.DownloadResponse>,
+  ) {
+    this.#call = call;
+    this.#iterator = iterator;
+    this.#first = first;
   }
-  return { limit, cursor: page.cursor ?? "" };
+
+  [Symbol.asyncIterator](): this {
+    return this;
+  }
+
+  async next(): Promise<IteratorResult<Uint8Array>> {
+    if (this.#done) return { done: true, value: undefined };
+    let result: IteratorResult<wire.DownloadResponse>;
+    if (this.#first) {
+      result = this.#first;
+      this.#first = undefined;
+    } else {
+      try {
+        result = await this.#iterator.next();
+      } catch (cause) {
+        this.#finish();
+        throw rpcError(DOWNLOAD_STREAM_OPERATION, cause);
+      }
+    }
+    if (result.done) {
+      this.#finish();
+      return { done: true, value: undefined };
+    }
+    return { done: false, value: result.value.chunk };
+  }
+
+  async return(): Promise<IteratorResult<Uint8Array>> {
+    this.#finish();
+    return { done: true, value: undefined };
+  }
+
+  #finish(): void {
+    if (this.#done) return;
+    this.#done = true;
+    this.#first = undefined;
+    this.#call.cancel();
+  }
 }
 
-function documentPage<T>(response: DocumentListResponse): DocumentPage<T> {
-  return {
-    items: response.json.map(decodeJson<T>),
-    nextCursor: optionalCursor(response.page?.next_cursor),
-    totalCount: parseUint64(response.total_count, "document total count"),
-  };
+/**
+ * Call a unary gRPC method and settle with its result. `signal` cancels the in-flight
+ * call when it aborts (the batch helpers use it to cancel a failed batch's other calls).
+ */
+export function unaryCall<Request, Response>(
+  operation: string,
+  method: (
+    request: Request,
+    metadata: grpc.Metadata,
+    options: grpc.CallOptions,
+    callback: (error: grpc.ServiceError | null, response?: Response) => void,
+  ) => grpc.ClientUnaryCall,
+  request: Request,
+  metadata: grpc.Metadata,
+  options: grpc.CallOptions = {},
+  signal?: AbortSignal,
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new RociaDbError(`${operation}: aborted`, { kind: "status", operation, code: grpc.status.CANCELLED }));
+      return;
+    }
+    let call: grpc.ClientUnaryCall | undefined;
+    const onAbort = (): void => call?.cancel();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    call = method(request, metadata, options, (error, response) => {
+      signal?.removeEventListener("abort", onAbort);
+      if (error) reject(rpcError(operation, error));
+      else if (response === undefined) {
+        reject(new RociaDbError(`${operation}: the server returned no response`, { kind: "status", operation }));
+      } else resolve(response);
+    });
+  });
 }
 
-function neighborPage(response: NeighborsResponse): Page<Neighbor> {
-  return {
-    items: response.neighbors.map((neighbor) => ({
-      nodeId: neighbor.node_id,
-      edgeId: neighbor.edge_id,
-    })),
-    nextCursor: optionalCursor(response.page?.next_cursor),
-  };
-}
-
-export function endpointFromHost(host: string): {
-  address: string;
-  credentials: grpc.ChannelCredentials;
-} {
-  const hasScheme = host.includes("://");
+/**
+ * Validate a host URL: a scheme (`http` or `https`, default `http`), a hostname and an
+ * optional port, nothing else. Exported for unit testing.
+ */
+export function endpointFromHost(host: string): { address: string; tls: boolean } {
+  if (host.includes("#")) {
+    throw configError(`RociaDB host must contain only a hostname and port, got a fragment in ${JSON.stringify(host)}`);
+  }
   let url: URL;
   try {
-    url = new URL(hasScheme ? host : `http://${host}`);
+    url = new URL(host.includes("://") ? host : `http://${host}`);
   } catch (cause) {
-    throw new RociaDbError("RociaDB host is not a valid URL", { kind: "connection", cause });
+    throw configError("invalid upstream host", cause);
   }
-  // WHATWG URL normalizes away a port that matches its scheme's default — e.g.
-  // `new URL("https://db.example.com:443").port` is `""`, not `"443"` — even though the
-  // caller wrote an explicit port. TLS terminates at a reverse proxy in front of the
-  // server, so `https://host:443` is the normal production endpoint; without this
-  // fallback it would always be rejected. A port that is empty because none was ever
-  // supplied is filled in the same way, from the scheme's own default.
-  const port = url.port || (url.protocol === "https:" ? "443" : url.protocol === "http:" ? "80" : "");
-  if (!url.hostname || !port || url.pathname !== "/") {
-    throw new RociaDbError("RociaDB host must contain only a hostname and port", {
-      kind: "connection",
-    });
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw configError(`RociaDB host must use http:// or https://, got ${JSON.stringify(url.protocol)}`);
   }
+  if (url.pathname !== "/" && url.pathname !== "") {
+    throw configError(`RociaDB host must contain only a hostname and port, got path ${JSON.stringify(url.pathname)}`);
+  }
+  if (url.search !== "" || host.includes("?")) {
+    throw configError(`RociaDB host must contain only a hostname and port, got query ${JSON.stringify(url.search)}`);
+  }
+  if (!url.hostname || url.username || url.password) {
+    throw configError("RociaDB host must contain only a hostname and port");
+  }
+  // WHATWG URL drops a port equal to the scheme's default (`https://h:443` has port ""),
+  // so the default is filled back in from the scheme.
+  const tls = url.protocol === "https:";
+  const port = url.port || (tls ? "443" : "80");
+  return { address: `${url.hostname}:${port}`, tls };
+}
+
+function resolveTimeout(value: number, name: string): number {
+  if (!Number.isFinite(value) || value <= 0) throw configError(`${name} must be greater than zero`);
+  return value;
+}
+
+function waitForReady(client: grpc.Client, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    client.waitForReady(Date.now() + timeoutMs, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
+function buildPutNodeRequest(tenantId: string, graph: string, node: NodeInput): wire.PutNodeRequest {
   return {
-    address: `${url.hostname}:${port}`,
-    credentials: url.protocol === "https:"
-      ? grpc.credentials.createSsl()
-      : grpc.credentials.createInsecure(),
+    tenant_id: tenantId,
+    graph,
+    node_id: node.nodeId,
+    json: encodeJson(node.value, "node json"),
+    request_id: node.requestId ?? `put_node:${randomUUID()}`,
   };
 }
 
-export function validateFileSize(sizeBytes: bigint): void {
-  if (sizeBytes < 0n) {
-    throw new RociaDbError("File size must not be negative", { kind: "validation" });
-  }
-  if (sizeBytes > BigInt(MAX_FILE_BYTES)) {
-    throw new RociaDbError(
-      `File size (${sizeBytes} bytes) exceeds the server's default ${MAX_FILE_BYTES}-byte (5 GiB) limit`,
-      { kind: "validation" },
-    );
-  }
-}
-
-export function requireChecksumLength(checksum: Uint8Array): Buffer {
-  if (checksum.byteLength !== CHECKSUM_BYTES) {
-    throw new RociaDbError(
-      `File checksum must be exactly ${CHECKSUM_BYTES} bytes (a SHA-256 digest), got ${checksum.byteLength}`,
-      { kind: "validation" },
-    );
-  }
-  return Buffer.from(checksum);
-}
-
-/**
- * Compute a SHA-256 digest of `bytes` when the caller supplies no checksum, or validate
- * that a supplied checksum is exactly {@link CHECKSUM_BYTES} bytes (the server rejects
- * any other length). Exported for unit testing; used internally by {@link
- * RociaDbClient.uploadFile}.
- */
-export function computeOrValidateChecksum(bytes: Uint8Array, checksum?: Uint8Array): Buffer {
-  return checksum === undefined
-    ? createHash("sha256").update(bytes).digest()
-    : requireChecksumLength(checksum);
-}
-
-/**
- * Re-chunk an iterable of arbitrarily-sized byte pieces into messages of exactly
- * {@link UPLOAD_CHUNK_BYTES} (1 MiB) each, except the last message, which carries
- * whatever remains. 1 MiB is the server's per-message ceiling, so this is the fewest
- * messages a file can take, and the only chunking safe against a server older than
- * `1.0.0-rc.16`, which reassembled a download from a guessed chunk count and truncated
- * anything sent in smaller pieces.
- *
- * Validates as it goes: throws before yielding a chunk that would push the running
- * total past `sizeBytes`, and throws once the source is exhausted if the total falls
- * short of `sizeBytes`. An empty source (`sizeBytes` 0n, no bytes at all) still yields
- * exactly one empty chunk, because the server only learns the file's metadata from a
- * message, and an upload that writes nothing would never deliver it.
- *
- * Exported for unit testing; used internally by {@link RociaDbClient.uploadFileStream}.
- */
-export async function* rechunkToUploadSize(
-  chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
-  sizeBytes: bigint,
-): AsyncGenerator<Buffer> {
-  let buffer = Buffer.alloc(0);
-  let totalWritten = 0n;
-  let wroteAny = false;
-
-  const accept = (byteLength: number): void => {
-    totalWritten += BigInt(byteLength);
-    if (totalWritten > sizeBytes) {
-      throw new RociaDbError(
-        `uploadFileStream received more data than sizeBytes (${sizeBytes} bytes) declared`,
-        { kind: "validation" },
-      );
-    }
-    wroteAny = true;
+function buildAddEdgeRequest(tenantId: string, graph: string, edge: EdgeInput): wire.AddEdgeRequest {
+  return {
+    tenant_id: tenantId,
+    graph,
+    edge_id: edge.edgeId,
+    from: edge.from,
+    to: edge.to,
+    label: edge.label,
+    json: encodeJson(edge.value, "edge json"),
+    request_id: edge.requestId ?? `add_edge:${randomUUID()}`,
   };
+}
 
-  for await (const chunk of chunks) {
-    buffer = buffer.byteLength === 0
-      ? Buffer.from(chunk)
-      : Buffer.concat([buffer, Buffer.from(chunk)]);
-    while (buffer.byteLength >= UPLOAD_CHUNK_BYTES) {
-      const piece = buffer.subarray(0, UPLOAD_CHUNK_BYTES);
-      accept(piece.byteLength);
-      yield piece;
-      buffer = Buffer.from(buffer.subarray(UPLOAD_CHUNK_BYTES));
+function neighborPage(response: wire.NeighborsResponse): Page<Neighbor> {
+  return {
+    items: response.neighbors.map((neighbor) => ({ nodeId: neighbor.node_id, edgeId: neighbor.edge_id })),
+    nextCursor: nonEmpty(response.page?.next_cursor),
+  };
+}
+
+/**
+ * The cursor to follow next, or `undefined` to stop: the server's cursor unless it is
+ * absent or one already followed (a cycle, however many steps long). An empty or short
+ * page never stops the walk on its own. Exported for unit testing.
+ */
+export function nextPaginationCursor(seenCursors: ReadonlySet<string>, nextCursor: string | undefined): string | undefined {
+  return nextCursor !== undefined && !seenCursors.has(nextCursor) ? nextCursor : undefined;
+}
+
+/**
+ * Decode one document page: every item's JSON (an error names the item's index), the
+ * cursor, the total, and the ids, which must pair one-to-one with the items or be empty.
+ * Exported for unit testing.
+ */
+export function decodeDocumentPage<T>(response: wire.DocumentListResponse, context: string): DocumentPage<T> {
+  const ids = response.ids ?? [];
+  if (ids.length !== 0 && ids.length !== response.json.length) {
+    throw decodeError(context, `the server returned ${ids.length} ids for ${response.json.length} documents`);
+  }
+  const items = response.json.map((json, index) => {
+    try {
+      return JSON.parse(Buffer.from(json).toString("utf8")) as T;
+    } catch (cause) {
+      throw decodeError(context, `item ${index}: ${cause instanceof Error ? cause.message : String(cause)}`, cause);
     }
-  }
-  // Flush the remainder, and for an empty source (no chunks, sizeBytes 0n) yield one
-  // empty chunk anyway: the server only learns the file's metadata from a message, and
-  // an upload that writes nothing would never deliver it.
-  if (buffer.byteLength > 0 || !wroteAny) {
-    accept(buffer.byteLength);
-    yield buffer;
-  }
-  if (totalWritten !== sizeBytes) {
-    throw new RociaDbError(
-      `uploadFileStream sent ${totalWritten} bytes but sizeBytes declared ${sizeBytes}`,
-      { kind: "validation" },
-    );
-  }
-}
-
-export function requireStreamChecksum(checksum: Uint8Array | undefined): Buffer {
-  if (checksum === undefined) {
-    throw new RociaDbError(
-      "uploadFileStream requires a precomputed 32-byte SHA-256 checksum in file.checksum: " +
-        "file metadata travels on the first gRPC message, before any chunk has been read " +
-        "from the source, so the SDK cannot hash the stream as it goes. Hash the source " +
-        "ahead of time, or use uploadFile for data already held in memory.",
-      { kind: "validation" },
-    );
-  }
-  return requireChecksumLength(checksum);
-}
-
-/**
- * Build the `UploadRequest` message sequence for an assisted, re-chunked upload: only
- * the first message carries the file's metadata (tenant/bucket/file id, size_bytes,
- * content_type, checksum, request_id) — the server only reads those fields off the first
- * message of the stream, so repeating them on every later message would be wasted
- * bandwidth and CPU.
- *
- * Exported for unit testing the exact wire shape produced; used internally by
- * {@link RociaDbClient.uploadFileStream}, which passes in `checksum` and `requestId`
- * already validated/defaulted.
- */
-export async function* buildUploadStreamRequests(
-  file: FileStreamUpload,
-  checksum: Buffer,
-  requestId: string,
-  chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
-): AsyncGenerator<UploadRequest> {
-  let isFirstMessage = true;
-  for await (const chunk of rechunkToUploadSize(chunks, file.sizeBytes)) {
-    yield isFirstMessage
-      ? {
-          tenant_id: file.tenantId,
-          bucket: file.bucket,
-          file_id: file.fileId,
-          size_bytes: file.sizeBytes.toString(),
-          content_type: file.contentType ?? "application/octet-stream",
-          checksum,
-          chunk,
-          request_id: requestId,
-        }
-      : {
-          tenant_id: "",
-          bucket: "",
-          file_id: "",
-          size_bytes: "0",
-          content_type: "",
-          checksum: Buffer.alloc(0),
-          chunk,
-          request_id: "",
-        };
-    isFirstMessage = false;
-  }
-}
-
-/**
- * Convert each {@link RawUploadMessage} into the wire `UploadRequest` shape unchanged —
- * no re-chunking, no validation, and no first-message/later-message distinction; every
- * field travels exactly as the caller supplied it, for every message.
- *
- * Exported for unit testing the passthrough behavior; used internally by
- * {@link RociaDbClient.uploadFileRaw}.
- */
-export async function* buildRawUploadRequests(
-  requests: AsyncIterable<RawUploadMessage> | Iterable<RawUploadMessage>,
-): AsyncGenerator<UploadRequest> {
-  for await (const message of requests) {
-    yield {
-      tenant_id: message.tenantId,
-      bucket: message.bucket,
-      file_id: message.fileId,
-      size_bytes: message.sizeBytes.toString(),
-      content_type: message.contentType,
-      checksum: Buffer.from(message.checksum),
-      chunk: Buffer.from(message.chunk),
-      request_id: message.requestId,
-    };
-  }
-}
-
-/**
- * Parses a wire-format protobuf `uint64` (transmitted as a decimal string, see
- * `longs: String` in {@link createServiceClients}) into a `bigint`, preserving the full
- * uint64 range. `kind: "decode"` because this is decoding a value out of a response
- * received from upstream, the same bucket as {@link decodeJson}.
- *
- * Exported for unit testing (no gRPC response is needed to exercise the decode-failure
- * branch); used internally by every response reader that carries a wire uint64.
- */
-export function parseUint64(value: string, field: string): bigint {
-  try {
-    return BigInt(value);
-  } catch (cause) {
-    throw new RociaDbError(`Invalid protobuf uint64 value for ${field}`, { kind: "decode", cause });
-  }
-}
-
-function credentialsFromEnvironment(): ClientCredentials {
-  const tokenUrl = process.env.AUTH_TOKEN_URL;
-  const clientId = process.env.AUTH_CLIENT_ID;
-  const clientSecret = process.env.AUTH_CLIENT_SECRET;
-  if (!tokenUrl || !clientId || !clientSecret) {
-    throw new RociaDbError(
-      "Missing auth configuration (set AUTH_TOKEN_URL, AUTH_CLIENT_ID, and AUTH_CLIENT_SECRET)",
-      { kind: "connection" },
-    );
-  }
-  return { tokenUrl, clientId, clientSecret };
+  });
+  const totalCount = parseUint64(response.total_count, "document total count");
+  return { items, nextCursor: nonEmpty(response.page?.next_cursor), totalCount, ids: [...ids] };
 }
