@@ -1,238 +1,193 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchOAuthToken, TokenManager } from "../auth.js";
-import { RociaDbError } from "../types.js";
+import { fetchToken, parseTokenResponse, TokenManager } from "../auth.js";
+import { RociaDbError } from "../errors.js";
 
 const CONFIG = { tokenUrl: "https://auth.example/token", clientId: "id", clientSecret: "secret" };
 
-/** Matches a rejected {@link RociaDbError} whose wrapped `cause` carries `message`. */
-function rejectedWithCause(message: string): (error: unknown) => boolean {
-  return (error: unknown) => {
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+function counterFetch(bodies: (n: number) => Response | Promise<Response>): { fetch: typeof fetch; calls: () => number } {
+  let calls = 0;
+  return {
+    fetch: (async () => {
+      calls += 1;
+      return bodies(calls);
+    }) as typeof fetch,
+    calls: () => calls,
+  };
+}
+
+function isAuth(pattern?: RegExp) {
+  return (error: unknown): boolean => {
     assert.ok(error instanceof RociaDbError);
     assert.equal(error.kind, "auth");
-    assert.ok(error.cause instanceof Error, "expected the network error to be preserved as .cause");
-    assert.equal(error.cause.message, message);
+    if (pattern) assert.match(error.message, pattern);
     return true;
   };
 }
 
-function tokenResponse(overrides: Partial<Record<string, unknown>> = {}): Response {
-  const body = { access_token: "token", expires_in: 3600, token_type: "Bearer", ...overrides };
-  return new Response(JSON.stringify(body), {
-    status: 200,
-    headers: { "content-type": "application/json" },
-  });
+async function quietly<T>(run: () => Promise<T>): Promise<T> {
+  const original = console.warn;
+  console.warn = () => undefined;
+  try {
+    return await run();
+  } finally {
+    console.warn = original;
+  }
 }
 
-test("TokenManager fetches and caches an OAuth token", async () => {
-  let calls = 0;
-  const mockFetch: typeof fetch = async () => {
-    calls += 1;
-    return tokenResponse();
-  };
-  const manager = new TokenManager(CONFIG, mockFetch);
-
-  await manager.initialize();
-  const first = await manager.metadata();
-  const second = await manager.metadata();
-
-  assert.deepEqual(first.get("authorization"), ["Bearer token"]);
-  assert.deepEqual(second.get("authorization"), ["Bearer token"]);
-  assert.equal(calls, 1);
+test("fetchToken posts the client-credentials form and returns the token", async () => {
+  let seen: { url: unknown; body: string; method?: string } | undefined;
+  const fake = (async (url: unknown, init?: RequestInit) => {
+    seen = { url, body: String(init?.body), method: init?.method };
+    return json({ access_token: "abc", expires_in: 600, token_type: "Bearer" });
+  }) as typeof fetch;
+  assert.deepEqual(await fetchToken(CONFIG, { fetch: fake }), { accessToken: "abc", expiresIn: 600, tokenType: "Bearer" });
+  assert.equal(seen?.url, CONFIG.tokenUrl);
+  assert.equal(seen?.method, "POST");
+  assert.equal(seen?.body, "grant_type=client_credentials&client_id=id&client_secret=secret");
 });
 
-test("TokenManager.invalidate(): the next metadata() call fetches a fresh token instead of reusing the cache", async () => {
-  let calls = 0;
-  const mockFetch: typeof fetch = async () => {
-    calls += 1;
-    return tokenResponse({ access_token: `token-${calls}` });
-  };
-  const manager = new TokenManager(CONFIG, mockFetch);
-
-  await manager.initialize();
-  assert.deepEqual((await manager.metadata()).get("authorization"), ["Bearer token-1"]);
-  assert.equal(calls, 1);
-
-  manager.invalidate();
-  assert.deepEqual((await manager.metadata()).get("authorization"), ["Bearer token-2"]);
-  assert.equal(calls, 2);
+test("fetchToken: network failure, non-2xx and non-JSON are kind auth", async () => {
+  const offline = (async () => {
+    throw new Error("ECONNREFUSED");
+  }) as typeof fetch;
+  await assert.rejects(fetchToken(CONFIG, { fetch: offline }), isAuth(/token request failed: ECONNREFUSED/));
+  await assert.rejects(fetchToken(CONFIG, { fetch: (async () => new Response("", { status: 401 })) as typeof fetch }), isAuth(/HTTP 401/));
+  await assert.rejects(fetchToken(CONFIG, { fetch: (async () => new Response("<html>")) as typeof fetch }), isAuth(/not valid JSON/));
 });
 
-test("fetchOAuthToken: exchanges client credentials for an access token (success case)", async () => {
-  let requestBody: string | undefined;
-  let requestHeaders: Headers | undefined;
-  const mockFetch: typeof fetch = async (_url, init) => {
-    requestBody = String(init?.body);
-    requestHeaders = new Headers(init?.headers);
-    return tokenResponse({ access_token: "abc123", expires_in: 120, token_type: "Bearer" });
-  };
-
-  const token = await fetchOAuthToken(CONFIG, mockFetch);
-
-  assert.deepEqual(token, { accessToken: "abc123", tokenType: "Bearer", expiresIn: 120 });
-  assert.equal(requestHeaders?.get("content-type"), "application/x-www-form-urlencoded");
-  const params = new URLSearchParams(requestBody);
-  assert.equal(params.get("grant_type"), "client_credentials");
-  assert.equal(params.get("client_id"), "id");
-  assert.equal(params.get("client_secret"), "secret");
-});
-
-test("fetchOAuthToken: a network failure is wrapped as kind \"auth\", preserving the cause", async () => {
-  const networkError = new Error("getaddrinfo ENOTFOUND");
-  const mockFetch: typeof fetch = async () => {
-    throw networkError;
-  };
-
-  await assert.rejects(fetchOAuthToken(CONFIG, mockFetch), (error: unknown) => {
-    assert.ok(error instanceof RociaDbError);
-    assert.equal(error.kind, "auth");
-    assert.equal(error.cause, networkError);
-    return true;
-  });
-});
-
-test("fetchOAuthToken: a non-2xx response is wrapped as kind \"auth\" and names the status", async () => {
-  const mockFetch: typeof fetch = async () =>
-    new Response("unauthorized", { status: 401 });
-
-  await assert.rejects(fetchOAuthToken(CONFIG, mockFetch), (error: unknown) => {
-    assert.ok(error instanceof RociaDbError);
-    assert.equal(error.kind, "auth");
-    assert.match(error.message, /401/);
-    return true;
-  });
-});
-
-test("fetchOAuthToken: a non-JSON response body is wrapped as kind \"auth\"", async () => {
-  const mockFetch: typeof fetch = async () =>
-    new Response("not json", { status: 200, headers: { "content-type": "text/plain" } });
-
-  await assert.rejects(fetchOAuthToken(CONFIG, mockFetch), (error: unknown) => {
-    assert.ok(error instanceof RociaDbError);
-    assert.equal(error.kind, "auth");
-    assert.match(error.message, /not valid JSON/);
-    return true;
-  });
-});
-
-test("fetchOAuthToken: a response missing a required field is rejected as kind \"auth\"", async () => {
-  for (const overrides of [
-    { access_token: undefined },
-    { token_type: undefined },
-    { expires_in: "soon" },
-  ]) {
-    const mockFetch: typeof fetch = async () => tokenResponse(overrides);
-    await assert.rejects(fetchOAuthToken(CONFIG, mockFetch), (error: unknown) => {
-      assert.ok(error instanceof RociaDbError);
-      assert.equal(error.kind, "auth");
-      assert.match(error.message, /invalid/);
-      return true;
-    });
+test("fetchToken: a hung IdP is cut off by the request timeout", async () => {
+  const hung = ((_url: unknown, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+    })) as typeof fetch;
+  // AbortSignal.timeout's timer is unref'd; a real hung IdP holds a socket that keeps the
+  // event loop alive, which this fake does not, so the test holds it open itself.
+  const keepAlive = setInterval(() => undefined, 1_000);
+  try {
+    await assert.rejects(fetchToken(CONFIG, { fetch: hung, requestTimeoutMs: 20 }), isAuth());
+  } finally {
+    clearInterval(keepAlive);
   }
 });
 
-test("TokenManager.refreshNow(): unconditionally refetches, ignoring the cached token and the skew margin", async () => {
-  let calls = 0;
-  const mockFetch: typeof fetch = async () => {
-    calls += 1;
-    // A long expiry and the default 30s skew mean metadata() alone would never refresh
-    // again here — refreshNow() must still hit the network unconditionally.
-    return tokenResponse({ access_token: `token-${calls}`, expires_in: 3600 });
-  };
-  const manager = new TokenManager(CONFIG, mockFetch);
+test("parseTokenResponse: lenient expires_in and a default token_type", async () => {
+  assert.equal(parseTokenResponse({ access_token: "a", expires_in: 3600 }).tokenType, "Bearer");
+  assert.equal(parseTokenResponse({ access_token: "a", expires_in: 3600.9 }).expiresIn, 3600);
+  assert.equal(parseTokenResponse({ access_token: "a", expires_in: " 3600 " }).expiresIn, 3600);
+  assert.equal(parseTokenResponse({ access_token: "a", expires_in: "12.5" }).expiresIn, 12);
+  assert.equal(parseTokenResponse({ access_token: "a", expires_in: 1, token_type: "bearer" }).tokenType, "bearer");
+  const assumed = await quietly(async () => parseTokenResponse({ access_token: "a" }));
+  assert.equal(assumed.expiresIn, 300);
+});
 
-  await manager.initialize();
-  assert.equal(calls, 1);
-  assert.deepEqual((await manager.metadata()).get("authorization"), ["Bearer token-1"]);
+test("parseTokenResponse: a missing token or an unusable expires_in is kind auth", () => {
+  for (const body of [
+    null,
+    [],
+    {},
+    { access_token: "" },
+    { access_token: "a", expires_in: -1 },
+    { access_token: "a", expires_in: "soon" },
+    { access_token: "a", expires_in: true },
+    { access_token: "a", expires_in: 1, token_type: 5 },
+  ]) {
+    assert.throws(() => parseTokenResponse(body), isAuth(), JSON.stringify(body));
+  }
+});
 
+test("TokenManager.create fetches the first token; metadata carries it", async () => {
+  const idp = counterFetch((n) => json({ access_token: `t${n}`, expires_in: 600, token_type: "Bearer" }));
+  const manager = await TokenManager.create(CONFIG, { fetch: idp.fetch });
+  assert.deepEqual(manager.metadata().get("authorization"), ["Bearer t1"]);
+  assert.deepEqual(manager.metadata().get("authorization"), ["Bearer t1"]);
+  assert.equal(idp.calls(), 1);
   await manager.refreshNow();
-  assert.equal(calls, 2, "refreshNow() must hit the network even though the cached token is nowhere near expiry");
-  assert.deepEqual((await manager.metadata()).get("authorization"), ["Bearer token-2"]);
+  assert.deepEqual(manager.metadata().get("authorization"), ["Bearer t2"]);
 });
 
-test("TokenManager.refreshNow(): a failing refresh rejects without discarding the still-cached token", async () => {
-  let calls = 0;
-  const mockFetch: typeof fetch = async () => {
-    calls += 1;
-    if (calls === 1) return tokenResponse({ access_token: "good-token", expires_in: 3600 });
-    throw new Error("token endpoint is down");
-  };
-  const manager = new TokenManager(CONFIG, mockFetch);
-  await manager.initialize();
-
-  await assert.rejects(manager.refreshNow(), rejectedWithCause("token endpoint is down"));
-
-  // The failed refreshNow() must not have overwritten the cached header: metadata()
-  // still serves the original token without triggering another network call (the cached
-  // token is nowhere near its 3600s expiry).
-  assert.deepEqual((await manager.metadata()).get("authorization"), ["Bearer good-token"]);
-  assert.equal(calls, 2);
+test("TokenManager.refreshInterval: two thirds of the lifetime, floored at 5 s, below the lifetime", async () => {
+  for (const [expiresIn, expected] of [
+    [600, 400_000],
+    [3, 2_000],
+    [1, 1_000],
+    [9, 6_000],
+    [6, 5_000],
+  ] as const) {
+    const manager = await TokenManager.create(CONFIG, {
+      fetch: (async () => json({ access_token: "a", expires_in: expiresIn })) as typeof fetch,
+    });
+    assert.equal(manager.refreshInterval(), expected, `expires_in ${expiresIn}`);
+  }
 });
 
-test(
-  "TokenManager.metadata(): a refresh failure within the skew margin falls back to the " +
-    "still-valid cached token instead of failing the in-flight RPC",
-  async () => {
-    let calls = 0;
-    const mockFetch: typeof fetch = async () => {
-      calls += 1;
-      if (calls === 1) {
-        // Expires in 1 real second; the default 30s refresh skew means the very next
-        // metadata() call already falls inside the "should refresh" window even though
-        // the token has not actually expired yet.
-        return tokenResponse({ access_token: "still-valid", expires_in: 1 });
-      }
-      throw new Error("token endpoint hiccup");
-    };
-    const manager = new TokenManager(CONFIG, mockFetch);
-    await manager.initialize();
-    assert.equal(calls, 1);
+test("TokenManager.refreshNow coalesces concurrent callers, failure included", async () => {
+  let release!: () => void;
+  let fail = false;
+  const idp = counterFetch(async (n) => {
+    if (n === 1) return json({ access_token: "t1", expires_in: 600 });
+    await new Promise<void>((resolve) => (release = resolve));
+    return fail ? new Response("", { status: 503 }) : json({ access_token: `t${n}`, expires_in: 600 });
+  });
+  const manager = await TokenManager.create(CONFIG, { fetch: idp.fetch });
 
-    const warnings: unknown[][] = [];
-    const originalWarn = console.warn;
-    console.warn = (...args: unknown[]) => warnings.push(args);
-    try {
-      const metadata = await manager.metadata();
-      assert.deepEqual(metadata.get("authorization"), ["Bearer still-valid"]);
-    } finally {
-      console.warn = originalWarn;
+  const together = [manager.refreshNow(), manager.refreshNow(), manager.refreshNow()];
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  await Promise.all(together);
+  assert.equal(idp.calls(), 2);
+
+  fail = true;
+  const failing = [manager.refreshNow(), manager.refreshNow()];
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  for (const attempt of failing) await assert.rejects(attempt, isAuth(/HTTP 503/));
+  assert.equal(idp.calls(), 3);
+  // The cached token survives a failed refresh, and a later caller makes its own attempt.
+  assert.deepEqual(manager.metadata().get("authorization"), ["Bearer t2"]);
+  fail = false;
+  const later = manager.refreshNow();
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  await later;
+  assert.equal(idp.calls(), 4);
+});
+
+test("TokenManager.ensureFresh refreshes only inside the margin", async () => {
+  const idp = counterFetch((n) => json({ access_token: `t${n}`, expires_in: 10 }));
+  const manager = await TokenManager.create(CONFIG, { fetch: idp.fetch });
+  await manager.ensureFresh(5_000);
+  assert.equal(idp.calls(), 1);
+  await manager.ensureFresh(20_000);
+  assert.equal(idp.calls(), 2);
+});
+
+test("TokenManager.spawnRefresh: requestRefresh wakes it; a failure backs off; stop() ends it", async () => {
+  let failures = 1;
+  const idp = counterFetch((n) => {
+    if (n > 1 && failures > 0) {
+      failures -= 1;
+      return new Response("", { status: 500 });
     }
-
-    assert.equal(calls, 2, "metadata() must have attempted (and failed) a refresh");
-    assert.equal(warnings.length, 1, "the swallowed refresh failure must be surfaced as a warning");
-    assert.match(String(warnings[0]?.[0]), /reusing the still-valid cached token/);
-  },
-);
-
-test(
-  "TokenManager.metadata(): once the cached token is genuinely expired, a failing refresh " +
-    "still throws instead of serving the stale token",
-  async () => {
-    let calls = 0;
-    const mockFetch: typeof fetch = async () => {
-      calls += 1;
-      if (calls === 1) return tokenResponse({ access_token: "will-expire", expires_in: 0 });
-      throw new Error("token endpoint hiccup");
-    };
-    const manager = new TokenManager(CONFIG, mockFetch);
-    await manager.initialize();
-    assert.equal(calls, 1);
-
-    // expires_in: 0 means #expiresAt was set to (roughly) Date.now() at fetch time; a
-    // short real sleep guarantees Date.now() has moved strictly past it.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-
-    await assert.rejects(manager.metadata(), rejectedWithCause("token endpoint hiccup"));
-    assert.equal(calls, 2);
-  },
-);
-
-test("TokenManager.metadata(): the very first refresh has no cached token to fall back to and propagates its failure", async () => {
-  const mockFetch: typeof fetch = async () => {
-    throw new Error("token endpoint unreachable");
-  };
-  const manager = new TokenManager(CONFIG, mockFetch);
-
-  await assert.rejects(manager.initialize(), rejectedWithCause("token endpoint unreachable"));
-  await assert.rejects(manager.metadata(), rejectedWithCause("token endpoint unreachable"));
+    return json({ access_token: `t${n}`, expires_in: 600 });
+  });
+  const manager = await TokenManager.create(CONFIG, { fetch: idp.fetch });
+  const guard = manager.spawnRefresh(60_000);
+  await quietly(async () => {
+    manager.requestRefresh();
+    for (let index = 0; index < 50 && idp.calls() < 2; index += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(idp.calls(), 2, "the wake-up attempted a refresh (which failed)");
+    // The failure is retried on a ~1 s backoff, not after the 60 s interval.
+    for (let index = 0; index < 300 && idp.calls() < 3; index += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(idp.calls(), 3);
+  });
+  assert.deepEqual(manager.metadata().get("authorization"), ["Bearer t3"]);
+  guard.stop();
+  manager.requestRefresh();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(idp.calls(), 3, "a stopped refresh no longer reacts to requestRefresh");
 });

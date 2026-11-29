@@ -23,4 +23,8 @@ run = "npm pack --dry-run"
 
 [tasks.check]
 description = "Run all checks required before publication"
-depends = ["typecheck", "test", "pack"]
+depends = ["typecheck", "test", "pack", "check-proto"]
+
+[tasks.check-proto]
+description = "Check the bundled .proto against the published contract in rociadb-sdks"
+run = "npm run check:proto"

@@ -1,97 +1,95 @@
-import type { ClientUnaryCall, Metadata, ServiceError, status } from "@grpc/grpc-js";
-import { RociaDbError } from "./types.js";
+import type { Metadata, ServiceError, status } from "@grpc/grpc-js";
+import { decodeError, encodeError, RociaDbError, validationError } from "./errors.js";
+import type { PageRequest } from "./proto.js";
 
+/** Page size used when the caller does not provide one. */
 export const DEFAULT_PAGE_SIZE = 20;
+/** Maximum concurrent in-flight requests for batch operations and neighbor fan-outs. */
 export const CONCURRENT_REQUESTS = 10;
+const MAX_UINT32 = 4_294_967_295;
 
-export function encodeJson(value: unknown): Buffer {
+export function encodeJson(value: unknown, context: string): Buffer {
+  let text: string | undefined;
   try {
-    return Buffer.from(JSON.stringify(value));
+    text = JSON.stringify(value);
   } catch (cause) {
-    throw new RociaDbError("Failed to encode JSON", { kind: "encode", cause });
+    throw encodeError(context, cause);
   }
+  if (text === undefined) {
+    throw encodeError(context, new TypeError(`${typeof value} is not representable as JSON`));
+  }
+  return Buffer.from(text);
 }
 
-export function decodeJson<T>(value: Uint8Array): T {
+export function decodeJson<T>(value: Uint8Array, context: string): T {
   try {
     return JSON.parse(Buffer.from(value).toString("utf8")) as T;
   } catch (cause) {
-    throw new RociaDbError("Failed to decode JSON", { kind: "decode", cause });
+    throw decodeError(context, cause instanceof Error ? cause.message : String(cause), cause);
   }
 }
 
-export function optionalCursor(cursor: string | undefined): string | undefined {
+/** Map the protobuf empty-string cursor to `undefined`. */
+export function nonEmpty(cursor: string | undefined): string | undefined {
   return cursor ? cursor : undefined;
 }
 
+/**
+ * Build a `PageRequest`, applying the SDK's default page size of 20.
+ *
+ * The SDK always sends an explicit limit, so the page size a caller gets never depends on
+ * the server's own default. A limit of zero (which the server rejects) or one that is not
+ * an integer in the `uint32` range is refused here, before any network call. The server's
+ * own ceiling (`limits.max_page_size`, 200 by default) is configurable server-side and
+ * deliberately not duplicated: any positive limit is forwarded and the server decides.
+ */
+export function pageRequest(limit: number | undefined, cursor: string | undefined): PageRequest {
+  const resolved = limit ?? DEFAULT_PAGE_SIZE;
+  if (!Number.isInteger(resolved) || resolved <= 0 || resolved > MAX_UINT32) {
+    throw validationError("page limit must be an integer greater than zero");
+  }
+  return { limit: resolved, cursor: cursor ?? "" };
+}
+
+/** Parse a wire `uint64` (a decimal string under `longs: String`) into a bigint. */
+export function parseUint64(value: string, field: string): bigint {
+  try {
+    return BigInt(value);
+  } catch (cause) {
+    throw decodeError(field, `invalid protobuf uint64 value ${JSON.stringify(value)}`, cause);
+  }
+}
+
+/** Wrap a failed gRPC call as a `kind: "status"` {@link RociaDbError}. */
 export function rpcError(operation: string, cause: unknown): RociaDbError {
-  // `cause` is whatever the failed call handed back; grpc-js normally supplies a
-  // ServiceError, but callers (and tests) may pass null/undefined/anything else, so this
-  // must not assume an object is present before reading its fields.
+  // grpc-js normally supplies a ServiceError, but this must not assume an object is
+  // present before reading its fields.
   const serviceError = (cause ?? undefined) as Partial<ServiceError> | undefined;
-  return new RociaDbError(`${operation} failed`, {
+  const details = typeof serviceError?.details === "string" && serviceError.details !== ""
+    ? serviceError.details
+    : cause instanceof Error
+      ? cause.message
+      : String(cause);
+  return new RociaDbError(`${operation}: ${details}`, {
     kind: "status",
     cause,
+    operation,
     code: typeof serviceError?.code === "number" ? (serviceError.code as status) : undefined,
     reason: extractReason(serviceError?.metadata),
   });
 }
 
-/** Read the server's `reason` trailing metadata (see RociaDbError.reason). */
+/** Read the server's `reason` trailing metadata. */
 function extractReason(metadata: Metadata | null | undefined): string | undefined {
-  const value = metadata?.get("reason")?.[0];
-  return typeof value === "string" ? value : undefined;
+  const value = typeof metadata?.get === "function" ? metadata.get("reason")[0] : undefined;
+  if (typeof value === "string") return value;
+  return Buffer.isBuffer(value) ? value.toString("utf8") : undefined;
 }
 
 /**
- * Call a unary gRPC method and resolve/reject with its result.
- *
- * `signal`, when supplied, cancels the in-flight gRPC call as soon as it aborts (see
- * {@link mapConcurrent}, which drives this from a batch's shared `AbortController` so a
- * failure in one item of a batch actively cancels the others' already-dispatched calls
- * rather than merely stopping new ones from being scheduled).
- */
-export function unary<Request, Response>(
-  operation: string,
-  method: (
-    request: Request,
-    metadata: Metadata,
-    callback: (error: ServiceError | null, response?: Response) => void,
-  ) => ClientUnaryCall,
-  request: Request,
-  metadata: Metadata,
-  signal?: AbortSignal,
-): Promise<Response> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new RociaDbError(`${operation} aborted`, { kind: "status" }));
-      return;
-    }
-    let call: ClientUnaryCall | undefined;
-    const onAbort = (): void => call?.cancel();
-    signal?.addEventListener("abort", onAbort, { once: true });
-    call = method(request, metadata, (error, response) => {
-      signal?.removeEventListener("abort", onAbort);
-      if (error) {
-        reject(rpcError(operation, error));
-      } else if (response === undefined) {
-        reject(new RociaDbError(`${operation} returned no response`, { kind: "status" }));
-      } else {
-        resolve(response);
-      }
-    });
-  });
-}
-
-/**
- * Run `mapper` over `values` with at most `concurrency` calls in flight at once.
- *
- * As soon as one call rejects, every other in-flight call is actively cancelled — not
- * merely prevented from being followed by new ones — via the `AbortSignal` passed to
- * `mapper`, which callers (see `RociaDbClient.putNodes`/`addEdges`/the neighbor-node
- * helpers) must thread down to {@link unary}. Retrying is always safe because every
- * write here carries an idempotency key, so cancelling already-dispatched requests is a
- * pure reduction in wasted server-side work, never a correctness risk.
+ * Run `mapper` over `values` with at most `concurrency` calls in flight, preserving
+ * order. As soon as one call rejects, every other in-flight call is cancelled through the
+ * `AbortSignal` passed to `mapper`, and the first error is rethrown.
  */
 export async function mapConcurrent<Input, Output>(
   values: readonly Input[],
@@ -109,10 +107,6 @@ export async function mapConcurrent<Input, Output>(
       try {
         output[index] = await mapper(values[index]!, index, controller.signal);
       } catch (error) {
-        // Stop this worker from claiming further indices, let every other worker's
-        // `while` check see `failed` before it starts another operation, and cancel
-        // every call already in flight so the server stops doing work for a batch that
-        // is going to be reported as failed anyway.
         if (!failed) {
           failed = true;
           firstError = error;
@@ -122,9 +116,19 @@ export async function mapConcurrent<Input, Output>(
       }
     }
   }
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, values.length) }, () => worker()),
-  );
+  await Promise.all(Array.from({ length: Math.min(concurrency, values.length) }, () => worker()));
   if (failed) throw firstError;
   return output;
+}
+
+/** Group `items` by `key`, keeping each group's items in their original order. */
+export function groupPreservingOrder<T>(items: readonly T[], key: (item: T) => string): T[][] {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const name = key(item);
+    const group = groups.get(name);
+    if (group) group.push(item);
+    else groups.set(name, [item]);
+  }
+  return [...groups.values()];
 }
