@@ -90,6 +90,9 @@ gone, and the table below maps every one of them.
   `rechunkToUploadSize`, `buildUploadStreamRequests`, `buildRawUploadRequests`,
   `pageRequest`, `validateFileSize`, `parseUint64`) are no longer reachable
   from the package root; they were never part of the documented API.
+- **Node.js 22 or newer is required** (`engines.node` is `>=22`, from `>=20`).
+  Node.js 20 reached end of life on 2026-04-30 and no longer receives security
+  fixes; CI now tests 22, 24 and 26.
 
 ### Added
 
@@ -149,10 +152,15 @@ gone, and the table below maps every one of them.
   identifiers and no payloads.
 - An integration suite running the real client against an in-process gRPC server
   and a mock OAuth2 identity provider (`src/test/support/`), a GitHub Actions
-  workflow (typecheck, tests on Node.js 20, 22 and 24, package contents, and the
+  workflow (typecheck, tests on Node.js 22, 24 and 26, package contents, and the
   contract check), and this changelog.
 
 ### Changed
+
+- `@grpc/grpc-js` is required at `^1.14.7` (from `^1.14.0`): 1.14.0–1.14.4 are
+  affected by GHSA-m9gg-hp2v-232j and GHSA-f596-whhp-79r4, which `npm audit`
+  rates high. Both concern grpc-js' server side, which the SDK only uses in its
+  tests, but the package no longer allows the affected releases.
 
 - `uploadFileChunked` (1.x's `uploadFileStream`) **agrees with the server about
   what happened**: the chunk that completes the declared size is held until the

@@ -37,7 +37,7 @@ Upgrading from 1.x? See [`CHANGELOG.md`](CHANGELOG.md) for the migration table.
 npm install @rocia/rociadb-sdk
 ```
 
-Node.js 20 or newer. The SDK uses `@grpc/grpc-js` and is meant for Node.js
+Node.js 22 or newer. The SDK uses `@grpc/grpc-js` and is meant for Node.js
 services, workers and CLIs; it does not run in a browser. A complete project
 wired against it is available as a starting point:
 [`example-ts-project`](https://github.com/RociaDB/example-ts-project).

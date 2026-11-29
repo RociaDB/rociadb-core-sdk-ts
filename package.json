@@ -33,7 +33,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "prepare": "npm run build",
@@ -54,7 +54,7 @@
     "typescript"
   ],
   "dependencies": {
-    "@grpc/grpc-js": "^1.14.0",
+    "@grpc/grpc-js": "^1.14.7",
     "@grpc/proto-loader": "^0.8.0"
   },
   "devDependencies": {
